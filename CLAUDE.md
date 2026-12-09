@@ -36,7 +36,7 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 | Command | Runs |
 |---|---|
 | `npm start` | `node --env-file-if-exists=.env src/server/index.js` |
-| `npm test` | `node --test` (built-in runner, recursive over `test/`) |
+| `npm test` | `node --test test/**/*.test.js` |
 | `npm run eval` | `node scripts/eval.js` (exits non-zero if any gate fails) |
 
 `--env-file-if-exists` is used instead of `--env-file` so the app boots on Render, where no `.env` file exists. It requires Node 22.9 or later.
@@ -89,44 +89,44 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 Check items off as they are completed and reviewed.
 
 ### Milestone 1: `feat/foundation`
-- [ ] `package.json` (no dependencies; scripts `start`, `test`, `eval`)
-- [ ] `governor.config.json` with default limits and `modelPricing`
-- [ ] Config validation (`src/governor/config.js`) plus tests
-- [ ] `.env.example`, `.gitignore`
-- [ ] `render.yaml` (free plan, `/healthz`, `MOCK_UPSTREAM=true`)
-- [ ] `src/server/index.js` with `GET /healthz` on `process.env.PORT`
-- [ ] `SPEC.md` and `CLAUDE.md` reviewed and approved
+- [x] `package.json` (no dependencies; scripts `start`, `test`, `eval`)
+- [x] `governor.config.json` with default limits and `modelPricing`
+- [x] Config validation (`src/governor/config.js`) plus tests
+- [x] `.env.example`, `.gitignore`
+- [x] `render.yaml` (free plan, `/healthz`, `MOCK_UPSTREAM=true`)
+- [x] `src/server/index.js` with `GET /healthz` on `process.env.PORT`
+- [x] `SPEC.md` and `CLAUDE.md` reviewed and approved
 
 ### Milestone 2: `feat/governor-core`
-- [ ] Cost calculator (`pricing.js`) and token estimator (`tokens.js`)
-- [ ] Cost ledger (`ledger.js`)
-- [ ] Sliding-window RPM limiter (`rate-limiter.js`)
-- [ ] SHA-256 loop detector (`loop-detector.js`)
-- [ ] Policy and failure-mode logic (`policy.js`), facade (`index.js`)
-- [ ] Ring buffer (`ring-buffer.js`) and eviction (`MAX_STORED_RUNS = 200`, `MAX_STORED_EVENTS = 500`)
-- [ ] Comprehensive `node:test` suite passing
-- [ ] Purity check: no forbidden imports (`node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`) under `src/governor/`
+- [x] Cost calculator (`pricing.js`) and token estimator (`tokens.js`)
+- [x] Cost ledger (`ledger.js`)
+- [x] Sliding-window RPM limiter (`rate-limiter.js`)
+- [x] SHA-256 loop detector (`loop-detector.js`)
+- [x] Policy and failure-mode logic (`policy.js`), facade (`index.js`)
+- [x] Ring buffer (`ring-buffer.js`) and eviction (`MAX_STORED_RUNS = 200`, `MAX_STORED_EVENTS = 500`)
+- [x] Comprehensive `node:test` suite passing
+- [x] Purity check: no forbidden imports (`node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`) under `src/governor/`
 
 ### Milestone 3: `feat/proxy-and-dashboard`
-- [ ] Run-ID resolution (header plus fallback)
-- [ ] Non-streaming proxy path with OpenAI errors, `X-Governor-*` headers, and SSRF guard (`redirect: "manual"`, DNS/IP validation)
-- [ ] Streaming SSE pass-through with `stream_options.include_usage` injection, split-chunk parsing, deterministic estimate fallback, and mid-stream `AbortController` cutoff
-- [ ] `GET /v1/models`
-- [ ] Mock upstream (deterministic, streaming and non-streaming, fault injection)
-- [ ] Event hub, `GET /api/events`, `GET /api/state` (all secrets stripped)
-- [ ] Config hot-reload with last-good fallback
-- [ ] Dashboard UI (XSS-safe `textContent` rendering) with budget progress bars and blocked-call feed
-- [ ] Demo simulator (normal, budget, loop) with bounded IP throttle and no API key required
-- [ ] End-to-end integration tests passing
+- [x] Run-ID resolution (header plus fallback)
+- [x] Non-streaming proxy path with OpenAI errors, `X-Governor-*` headers, and SSRF guard (`redirect: "manual"`, DNS/IP validation)
+- [x] Streaming SSE pass-through with `stream_options.include_usage` injection, split-chunk parsing, deterministic estimate fallback, and mid-stream `AbortController` cutoff
+- [x] `GET /v1/models`
+- [x] Mock upstream (deterministic, streaming and non-streaming, fault injection)
+- [x] Event hub, `GET /api/events`, `GET /api/state` (all secrets stripped)
+- [x] Config hot-reload with last-good fallback
+- [x] Dashboard UI (XSS-safe `textContent` rendering) with budget progress bars and blocked-call feed
+- [x] Demo simulator (normal, budget, loop) with bounded IP throttle and no API key required
+- [x] End-to-end integration tests passing
 
 ### Milestone 4: `feat/evals-and-docs`
-- [ ] `npm run eval` with gates E1 to E8 (SPEC §10)
-- [ ] Proxy overhead p95 < 5 ms verified
-- [ ] Exact cost accuracy verified
-- [ ] Loop, budget, and rate-limit enforcement verified on scripted runaway agents
-- [ ] Memory bound verified
-- [ ] Final `README.md` (quick start, config, error codes, Render deploy, tradeoffs)
-- [ ] Deployed to Render free tier; `/healthz` and demo verified
+- [x] `npm run eval` with gates E1 to E8 (SPEC §10)
+- [x] Proxy overhead p95 < 5 ms verified
+- [x] Exact cost accuracy verified
+- [x] Loop, budget, and rate-limit enforcement verified on scripted runaway agents
+- [x] Memory bound verified
+- [x] Final `README.md` (quick start, config, error codes, Render deploy, tradeoffs)
+- [ ] Deployed to Render free tier; `/healthz` and demo verified (awaiting live Render deploy)
 
 ## Definition of done (every milestone)
 

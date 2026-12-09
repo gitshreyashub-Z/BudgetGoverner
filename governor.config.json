@@ -1,0 +1,13 @@
+{
+  "maxUsdPerRun": 0.5,
+  "maxCallsPerMinute": 30,
+  "loopThreshold": 3,
+  "failureMode": "fail_closed",
+  "defaultModel": "gemini-3.5-flash-lite",
+  "modelPricing": {
+    "gemini-3.5-flash-lite": { "inputPerMTokUsd": 0.10, "outputPerMTokUsd": 0.40 },
+    "gemini-3.8-flash":      { "inputPerMTokUsd": 0.30, "outputPerMTokUsd": 1.20 },
+    "gemini-4-hydrogen":     { "inputPerMTokUsd": 0.50, "outputPerMTokUsd": 2.00 },
+    "mock-model":            { "inputPerMTokUsd": 1.00, "outputPerMTokUsd": 4.00 }
+  }
+}

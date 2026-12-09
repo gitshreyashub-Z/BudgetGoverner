@@ -36,7 +36,7 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 | Command | Runs |
 |---|---|
 | `npm start` | `node --env-file-if-exists=.env src/server/index.js` |
-| `npm test` | `node --test` (built-in runner, recursive over `test/`) |
+| `npm test` | `node --test test/**/*.test.js` |
 | `npm run eval` | `node scripts/eval.js` (exits non-zero if any gate fails) |
 
 `--env-file-if-exists` is used instead of `--env-file` so the app boots on Render, where no `.env` file exists. It requires Node 22.9 or later.
@@ -89,13 +89,13 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 Check items off as they are completed and reviewed.
 
 ### Milestone 1: `feat/foundation`
-- [ ] `package.json` (no dependencies; scripts `start`, `test`, `eval`)
-- [ ] `governor.config.json` with default limits and `modelPricing`
-- [ ] Config validation (`src/governor/config.js`) plus tests
-- [ ] `.env.example`, `.gitignore`
-- [ ] `render.yaml` (free plan, `/healthz`, `MOCK_UPSTREAM=true`)
-- [ ] `src/server/index.js` with `GET /healthz` on `process.env.PORT`
-- [ ] `SPEC.md` and `CLAUDE.md` reviewed and approved
+- [x] `package.json` (no dependencies; scripts `start`, `test`, `eval`)
+- [x] `governor.config.json` with default limits and `modelPricing`
+- [x] Config validation (`src/governor/config.js`) plus tests
+- [x] `.env.example`, `.gitignore`
+- [x] `render.yaml` (free plan, `/healthz`, `MOCK_UPSTREAM=true`)
+- [x] `src/server/index.js` with `GET /healthz` on `process.env.PORT`
+- [x] `SPEC.md` and `CLAUDE.md` reviewed and approved
 
 ### Milestone 2: `feat/governor-core`
 - [ ] Cost calculator (`pricing.js`) and token estimator (`tokens.js`)

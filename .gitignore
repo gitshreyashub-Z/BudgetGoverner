@@ -1,0 +1,16 @@
+# Local environment secrets (never commit .env; track .env.example only)
+.env
+.env.*
+!.env.example
+
+# Forbidden third-party package directories if created accidentally
+node_modules/
+
+# Logs and coverage
+*.log
+npm-debug.log*
+coverage/
+
+# OS metadata
+.DS_Store
+Thumbs.db

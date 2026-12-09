@@ -1,0 +1,14 @@
+{
+  "name": "budget-governor",
+  "version": "0.1.0",
+  "description": "OpenAI-compatible HTTP proxy enforcing per-run USD budgets, rate limits, and runaway loop detection",
+  "type": "module",
+  "engines": {
+    "node": ">=22.9.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server/index.js",
+    "test": "node --test test/**/*.test.js",
+    "eval": "node scripts/eval.js"
+  }
+}

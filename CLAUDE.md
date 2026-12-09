@@ -4,7 +4,7 @@ Guidance for Claude Code (and any contributor) working in this repository. **Rea
 
 ## What this project is
 
-Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token and USD budgets, detects runaway agent loops, and streams live telemetry to a dashboard. It must deploy on Render's **$0 free tier (512 MB RAM)**.
+Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token and USD budgets, detects runaway agent loops, and streams live telemetry to a dashboard. It is deployed on Render's **$0 free tier (512 MB RAM)** at [https://budget-governor.onrender.com/](https://budget-governor.onrender.com/).
 
 ## Working agreement
 
@@ -126,7 +126,7 @@ Check items off as they are completed and reviewed.
 - [x] Loop, budget, and rate-limit enforcement verified on scripted runaway agents
 - [x] Memory bound verified
 - [x] Final `README.md` (quick start, config, error codes, Render deploy, tradeoffs)
-- [ ] Deployed to Render free tier; `/healthz` and demo verified (awaiting live Render deploy)
+- [x] Deployed to Render free tier; `/healthz` and demo verified ([https://budget-governor.onrender.com/](https://budget-governor.onrender.com/))
 
 ## Definition of done (every milestone)
 

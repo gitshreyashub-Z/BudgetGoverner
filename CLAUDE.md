@@ -98,14 +98,14 @@ Check items off as they are completed and reviewed.
 - [x] `SPEC.md` and `CLAUDE.md` reviewed and approved
 
 ### Milestone 2: `feat/governor-core`
-- [ ] Cost calculator (`pricing.js`) and token estimator (`tokens.js`)
-- [ ] Cost ledger (`ledger.js`)
-- [ ] Sliding-window RPM limiter (`rate-limiter.js`)
-- [ ] SHA-256 loop detector (`loop-detector.js`)
-- [ ] Policy and failure-mode logic (`policy.js`), facade (`index.js`)
-- [ ] Ring buffer (`ring-buffer.js`) and eviction (`MAX_STORED_RUNS = 200`, `MAX_STORED_EVENTS = 500`)
-- [ ] Comprehensive `node:test` suite passing
-- [ ] Purity check: no forbidden imports (`node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`) under `src/governor/`
+- [x] Cost calculator (`pricing.js`) and token estimator (`tokens.js`)
+- [x] Cost ledger (`ledger.js`)
+- [x] Sliding-window RPM limiter (`rate-limiter.js`)
+- [x] SHA-256 loop detector (`loop-detector.js`)
+- [x] Policy and failure-mode logic (`policy.js`), facade (`index.js`)
+- [x] Ring buffer (`ring-buffer.js`) and eviction (`MAX_STORED_RUNS = 200`, `MAX_STORED_EVENTS = 500`)
+- [x] Comprehensive `node:test` suite passing
+- [x] Purity check: no forbidden imports (`node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`) under `src/governor/`
 
 ### Milestone 3: `feat/proxy-and-dashboard`
 - [ ] Run-ID resolution (header plus fallback)

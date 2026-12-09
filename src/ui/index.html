@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Budget Governor — Agent Spend &amp; Loop Control</title>
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-alt: #f0f3f7;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #656d76;
+      --accent: #0969da;
+      --green: #1a7f37;
+      --green-bg: #dafbe1;
+      --amber: #9a6700;
+      --amber-bg: #fff8c5;
+      --red: #cf222e;
+      --red-bg: #ffebe9;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #1c2128;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --green: #3fb950;
+        --green-bg: rgba(63, 185, 80, 0.16);
+        --amber: #d29922;
+        --amber-bg: rgba(210, 153, 34, 0.18);
+        --red: #f85149;
+        --red-bg: rgba(248, 81, 73, 0.16);
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: 1.25rem;
+    }
+
+    .subtitle {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 0.875rem;
+    }
+
+    .badges {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }
+
+    .badge.ok { color: var(--green); background: var(--green-bg); border-color: transparent; }
+    .badge.warn { color: var(--amber); background: var(--amber-bg); border-color: transparent; }
+    .badge.err { color: var(--red); background: var(--red-bg); border-color: transparent; }
+
+    .totals {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+
+    .stat-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .stat-value {
+      margin-top: 6px;
+      font-size: 1.45rem;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .panel-header h2 {
+      margin: 0;
+      font-size: 1rem;
+    }
+
+    .demo-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-alt);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.875rem;
+      padding: 8px 14px;
+      transition: opacity 0.15s ease;
+    }
+
+    button:hover { opacity: 0.85; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #ffffff; border-color: transparent; }
+
+    .demo-status {
+      font-size: 0.85rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 900px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .mono { font-family: var(--mono); }
+
+    .progress-outer {
+      width: 120px;
+      height: 8px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .progress-inner {
+      height: 100%;
+      width: 0%;
+      transition: width 0.2s ease;
+    }
+
+    .bar-green { background: var(--green); }
+    .bar-amber { background: var(--amber); }
+    .bar-red { background: var(--red); }
+
+    .progress-text {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-top: 3px;
+    }
+
+    .empty {
+      color: var(--muted);
+      font-size: 0.875rem;
+      padding: 12px 0;
+    }
+
+    .config-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .kv {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .kv-key {
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+
+    .kv-val {
+      font-family: var(--mono);
+      font-weight: 600;
+      font-size: 0.9rem;
+      margin-top: 2px;
+    }
+
+    .flash {
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+
+    .flash.visible {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Budget Governor</h1>
+        <p class="subtitle">OpenAI-compatible proxy enforcing per-run USD limits, RPM caps, and loop guards</p>
+      </div>
+      <div class="badges">
+        <span id="mode-badge" class="badge">MODE</span>
+        <span id="conn-badge" class="badge warn">Connecting</span>
+      </div>
+    </header>
+
+    <section class="totals" aria-label="Cumulative totals">
+      <div class="card">
+        <div class="stat-label">Tracked Runs</div>
+        <div id="total-runs" class="stat-value">0</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Total Calls</div>
+        <div id="total-calls" class="stat-value">0</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Total Tokens</div>
+        <div id="total-tokens" class="stat-value">0</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Total USD Spent</div>
+        <div id="total-usd" class="stat-value">$0.000000</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Blocked Calls</div>
+        <div id="total-blocked" class="stat-value">0</div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Simulator">
+      <div class="panel-header">
+        <h2>Simulate Agent Run / Runaway Loop</h2>
+        <span id="demo-status" class="demo-status">Uses built-in mock upstream ($0, no API key required)</span>
+      </div>
+      <div class="demo-controls">
+        <button id="btn-normal" class="primary" type="button">Normal run</button>
+        <button id="btn-budget" type="button">Budget-exceeded run</button>
+        <button id="btn-loop" type="button">Loop-detected block</button>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Active runs">
+      <div class="panel-header">
+        <h2>Active Runs</h2>
+        <span class="subtitle">Progress bars: &lt;70% green, 70-90% amber, &gt;90% red</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Run ID</th>
+              <th>Status</th>
+              <th>Calls (Blocked)</th>
+              <th>Tokens (In / Out)</th>
+              <th>Spent (USD)</th>
+              <th>Budget Progress</th>
+            </tr>
+          </thead>
+          <tbody id="runs-body"></tbody>
+        </table>
+      </div>
+      <div id="runs-empty" class="empty">No runs recorded yet. Send an API call or trigger a simulator run above.</div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card" aria-label="Blocked calls">
+        <div class="panel-header">
+          <h2>Blocked Calls Feed</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Run</th>
+                <th>Code</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody id="blocked-body"></tbody>
+          </table>
+        </div>
+        <div id="blocked-empty" class="empty">No blocked calls yet.</div>
+      </section>
+
+      <section class="card" aria-label="Live configuration">
+        <div class="panel-header">
+          <h2>Live Configuration</h2>
+          <span id="config-flash" class="badge ok flash">Reloaded</span>
+        </div>
+        <div id="config-kv" class="config-grid"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Input $/MTok</th>
+                <th>Output $/MTok</th>
+              </tr>
+            </thead>
+            <tbody id="pricing-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const state = {
+        config: null,
+        runs: new Map(),
+        blocked: [],
+        mockUpstream: false,
+        demoEnabled: true
+      };
+
+      const el = {
+        modeBadge: document.getElementById('mode-badge'),
+        connBadge: document.getElementById('conn-badge'),
+        totalRuns: document.getElementById('total-runs'),
+        totalCalls: document.getElementById('total-calls'),
+        totalTokens: document.getElementById('total-tokens'),
+        totalUsd: document.getElementById('total-usd'),
+        totalBlocked: document.getElementById('total-blocked'),
+        demoStatus: document.getElementById('demo-status'),
+        runsBody: document.getElementById('runs-body'),
+        runsEmpty: document.getElementById('runs-empty'),
+        blockedBody: document.getElementById('blocked-body'),
+        blockedEmpty: document.getElementById('blocked-empty'),
+        configFlash: document.getElementById('config-flash'),
+        configKv: document.getElementById('config-kv'),
+        pricingBody: document.getElementById('pricing-body'),
+        btnNormal: document.getElementById('btn-normal'),
+        btnBudget: document.getElementById('btn-budget'),
+        btnLoop: document.getElementById('btn-loop')
+      };
+
+      let flashTimer = null;
+
+      function formatUsd(microUsd) {
+        const val = Math.max(0, Math.trunc(Number(microUsd) || 0));
+        const whole = Math.floor(val / 1000000);
+        const frac = String(val % 1000000).padStart(6, '0');
+        return '$' + whole + '.' + frac;
+      }
+
+      function formatTime(ms) {
+        if (!ms) return '-';
+        try {
+          return new Date(ms).toLocaleTimeString();
+        } catch {
+          return String(ms);
+        }
+      }
+
+      function makeCell(text, className) {
+        const td = document.createElement('td');
+        if (className) td.className = className;
+        td.textContent = text;
+        return td;
+      }
+
+      function statusBadgeClass(status) {
+        if (status === 'blocked') return 'badge err';
+        if (status === 'idle') return 'badge warn';
+        return 'badge ok';
+      }
+
+      function renderTotals() {
+        let calls = 0;
+        let tokens = 0;
+        let microUsd = 0;
+        let blockedCount = 0;
+
+        for (const run of state.runs.values()) {
+          calls += run.calls || 0;
+          tokens += (run.promptTokens || 0) + (run.completionTokens || 0);
+          microUsd += run.costMicroUsd || 0;
+          blockedCount += run.blockedCalls || 0;
+        }
+
+        el.totalRuns.textContent = String(state.runs.size);
+        el.totalCalls.textContent = String(calls);
+        el.totalTokens.textContent = tokens.toLocaleString();
+        el.totalUsd.textContent = formatUsd(microUsd);
+        el.totalBlocked.textContent = String(blockedCount);
+      }
+
+      function renderRuns() {
+        const defaultLimitMicro = state.config
+          ? Math.round((state.config.maxUsdPerRun || 0.5) * 1000000)
+          : 500000;
+
+        const sorted = Array.from(state.runs.values()).sort(
+          (a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
+        );
+
+        el.runsBody.replaceChildren();
+        el.runsEmpty.style.display = sorted.length === 0 ? 'block' : 'none';
+
+        for (const run of sorted) {
+          const tr = document.createElement('tr');
+          tr.appendChild(makeCell(run.runId, 'mono'));
+
+          const statusTd = document.createElement('td');
+          const statusSpan = document.createElement('span');
+          statusSpan.className = statusBadgeClass(run.status);
+          statusSpan.textContent = run.status || 'active';
+          statusTd.appendChild(statusSpan);
+          tr.appendChild(statusTd);
+
+          tr.appendChild(makeCell(run.calls + ' (' + (run.blockedCalls || 0) + ')', 'mono'));
+          tr.appendChild(
+            makeCell((run.promptTokens || 0) + ' / ' + (run.completionTokens || 0), 'mono')
+          );
+          tr.appendChild(makeCell(formatUsd(run.costMicroUsd), 'mono'));
+
+          const limitMicro = run.limitOverrideMicroUsd || defaultLimitMicro;
+          const pct = limitMicro > 0 ? Math.min(100, (run.costMicroUsd / limitMicro) * 100) : 0;
+          const barTd = document.createElement('td');
+          const outer = document.createElement('div');
+          outer.className = 'progress-outer';
+          const inner = document.createElement('div');
+          inner.className =
+            'progress-inner ' +
+            (pct > 90 ? 'bar-red' : pct >= 70 ? 'bar-amber' : 'bar-green');
+          inner.style.width = pct.toFixed(1) + '%';
+          outer.appendChild(inner);
+          const pctText = document.createElement('div');
+          pctText.className = 'progress-text';
+          pctText.textContent = pct.toFixed(1) + '% of ' + formatUsd(limitMicro);
+          barTd.appendChild(outer);
+          barTd.appendChild(pctText);
+          tr.appendChild(barTd);
+
+          el.runsBody.appendChild(tr);
+        }
+      }
+
+      function renderBlocked() {
+        const items = state.blocked.slice(-50).reverse();
+        el.blockedBody.replaceChildren();
+        el.blockedEmpty.style.display = items.length === 0 ? 'block' : 'none';
+
+        for (const item of items) {
+          const tr = document.createElement('tr');
+          tr.appendChild(makeCell(formatTime(item.ts), 'mono'));
+          tr.appendChild(makeCell(item.runId || '-', 'mono'));
+
+          const codeTd = document.createElement('td');
+          const codeSpan = document.createElement('span');
+          codeSpan.className = 'badge err';
+          codeSpan.textContent = item.code || 'BLOCKED';
+          codeTd.appendChild(codeSpan);
+          tr.appendChild(codeTd);
+
+          tr.appendChild(makeCell(item.reason || ''));
+          el.blockedBody.appendChild(tr);
+        }
+      }
+
+      function renderConfig() {
+        const cfg = state.config;
+        if (!cfg) return;
+
+        el.configKv.replaceChildren();
+        const entries = [
+          ['Max USD / Run', '$' + cfg.maxUsdPerRun],
+          ['Max Calls / Min', String(cfg.maxCallsPerMinute)],
+          ['Loop Threshold', String(cfg.loopThreshold)],
+          ['Failure Mode', String(cfg.failureMode)],
+          ['Default Model', String(cfg.defaultModel)]
+        ];
+        for (const [k, v] of entries) {
+          const box = document.createElement('div');
+          box.className = 'kv';
+          const keyEl = document.createElement('div');
+          keyEl.className = 'kv-key';
+          keyEl.textContent = k;
+          const valEl = document.createElement('div');
+          valEl.className = 'kv-val';
+          valEl.textContent = v;
+          box.appendChild(keyEl);
+          box.appendChild(valEl);
+          el.configKv.appendChild(box);
+        }
+
+        el.pricingBody.replaceChildren();
+        for (const [model, price] of Object.entries(cfg.modelPricing || {})) {
+          const tr = document.createElement('tr');
+          tr.appendChild(makeCell(model, 'mono'));
+          tr.appendChild(makeCell('$' + Number(price.inputPerMTokUsd).toFixed(2), 'mono'));
+          tr.appendChild(makeCell('$' + Number(price.outputPerMTokUsd).toFixed(2), 'mono'));
+          el.pricingBody.appendChild(tr);
+        }
+      }
+
+      function flashConfig(text, isError) {
+        if (flashTimer) clearTimeout(flashTimer);
+        el.configFlash.textContent = text;
+        el.configFlash.className = 'badge ' + (isError ? 'err' : 'ok') + ' flash visible';
+        flashTimer = setTimeout(() => {
+          el.configFlash.className = 'badge ok flash';
+        }, 2500);
+      }
+
+      function applyStateSnapshot(snap) {
+        state.config = snap.config;
+        state.mockUpstream = Boolean(snap.mockUpstream);
+        state.demoEnabled = snap.demoEnabled !== false;
+
+        state.runs.clear();
+        for (const run of snap.runs || []) {
+          state.runs.set(run.runId, run);
+        }
+        state.blocked = Array.isArray(snap.blocked) ? snap.blocked.slice(-200) : [];
+
+        el.modeBadge.textContent = state.mockUpstream ? 'MOCK UPSTREAM ($0)' : 'LIVE UPSTREAM';
+        el.modeBadge.className = state.mockUpstream ? 'badge ok' : 'badge warn';
+
+        for (const btn of [el.btnNormal, el.btnBudget, el.btnLoop]) {
+          btn.disabled = !state.demoEnabled;
+        }
+
+        renderTotals();
+        renderRuns();
+        renderBlocked();
+        renderConfig();
+      }
+
+      async function loadState() {
+        try {
+          const res = await fetch('/api/state');
+          if (!res.ok) return;
+          const snap = await res.json();
+          applyStateSnapshot(snap);
+        } catch {
+          // Will retry on next EventSource connect
+        }
+      }
+
+      function handleEvent(evt) {
+        if (!evt || typeof evt !== 'object') return;
+        if (evt.type === 'run.updated' && evt.run) {
+          state.runs.set(evt.run.runId, evt.run);
+          if (state.runs.size > 200) {
+            const entries = Array.from(state.runs.values()).sort(
+              (a, b) => (a.lastActivityAt || 0) - (b.lastActivityAt || 0)
+            );
+            while (entries.length > 200) {
+              const oldest = entries.shift();
+              state.runs.delete(oldest.runId);
+            }
+          }
+          renderTotals();
+          renderRuns();
+        } else if (evt.type === 'call.blocked') {
+          state.blocked.push({
+            id: evt.id,
+            ts: evt.ts,
+            runId: evt.runId,
+            code: evt.code,
+            reason: evt.reason
+          });
+          if (state.blocked.length > 200) {
+            state.blocked.shift();
+          }
+          renderBlocked();
+        } else if (evt.type === 'config.reloaded' && evt.config) {
+          state.config = evt.config;
+          renderConfig();
+          renderRuns();
+          flashConfig('Reloaded', false);
+        } else if (evt.type === 'config.rejected') {
+          flashConfig('Reload rejected', true);
+        }
+      }
+
+      function connectEvents() {
+        const es = new EventSource('/api/events');
+        es.onopen = function () {
+          el.connBadge.textContent = 'Live';
+          el.connBadge.className = 'badge ok';
+          void loadState();
+        };
+        es.onerror = function () {
+          el.connBadge.textContent = 'Reconnecting...';
+          el.connBadge.className = 'badge warn';
+        };
+        es.onmessage = function (msg) {
+          try {
+            handleEvent(JSON.parse(msg.data));
+          } catch {
+            // Ignore unparseable SSE event
+          }
+        };
+      }
+
+      async function triggerDemo(scenario) {
+        el.demoStatus.textContent = 'Starting ' + scenario + ' demo...';
+        try {
+          const res = await fetch('/api/demo/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scenario: scenario })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            el.demoStatus.textContent = data?.error?.message || 'Demo rejected (' + res.status + ')';
+            return;
+          }
+          el.demoStatus.textContent = 'Running ' + data.runId + ' (' + data.scenario + ')';
+        } catch (err) {
+          el.demoStatus.textContent = 'Failed to start demo: ' + err.message;
+        }
+      }
+
+      el.btnNormal.addEventListener('click', () => triggerDemo('normal'));
+      el.btnBudget.addEventListener('click', () => triggerDemo('budget'));
+      el.btnLoop.addEventListener('click', () => triggerDemo('loop'));
+
+      void loadState();
+      connectEvents();
+    })();
+  </script>
+</body>
+</html>

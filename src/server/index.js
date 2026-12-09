@@ -2,18 +2,31 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateConfig } from '../governor/config.js';
+import { createGovernor } from '../governor/index.js';
+import { buildErrorBody } from '../proxy/errors.js';
+import { createProxyHandler } from '../proxy/handler.js';
+import { createRunIdResolver } from '../proxy/run-id.js';
+import {
+  DEFAULT_UPSTREAM_BASE_URL,
+  DEFAULT_UPSTREAM_TIMEOUT_MS,
+  validateUpstreamUrlSyntax
+} from '../proxy/upstream.js';
+import { createConfigStore, loadAndValidateConfigFile } from './config-store.js';
+import { createDemoRunner } from './demo.js';
+import { createEventHub } from './events.js';
+import { createMockUpstream } from './mock-upstream.js';
 
 const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_PORT = 3000;
 const DEFAULT_CONFIG_PATH = './governor.config.json';
+const DEFAULT_EVICT_INTERVAL_MS = 60_000;
 const SHUTDOWN_TIMEOUT_MS = 5000;
+
+const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_UI_PATH = path.resolve(CURRENT_DIR, '..', 'ui', 'index.html');
 
 /**
  * Emit structured JSON log line without secrets or request bodies.
- * @param {'info' | 'error'} level
- * @param {string} event
- * @param {Record<string, unknown>} [fields]
  */
 function defaultLog(level, event, fields = {}) {
   const entry = JSON.stringify({
@@ -31,8 +44,6 @@ function defaultLog(level, event, fields = {}) {
 
 /**
  * Parse and validate an integer TCP port (0..65535).
- * @param {string | number | undefined} rawPort
- * @returns {number}
  */
 export function parsePort(rawPort) {
   if (rawPort === undefined || rawPort === '') {
@@ -51,42 +62,11 @@ export function parsePort(rawPort) {
 
 /**
  * Read, parse, and validate governor configuration from disk.
- * @param {string} configPath
- * @returns {object}
  */
 export function loadAndValidateConfig(configPath) {
-  const resolvedPath = path.resolve(process.cwd(), configPath);
-  let rawText;
-  try {
-    rawText = fs.readFileSync(resolvedPath, 'utf8');
-  } catch (err) {
-    throw new Error(`Failed to read config at "${resolvedPath}": ${err.message}`);
-  }
-
-  // Strip UTF-8 BOM if authored on Windows tools.
-  const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleanText);
-  } catch (err) {
-    throw new Error(`Invalid JSON in config at "${resolvedPath}": ${err.message}`);
-  }
-
-  const result = validateConfig(parsed);
-  if (!result.ok) {
-    throw new Error(`Invalid config at "${resolvedPath}": ${result.errors.join('; ')}`);
-  }
-
-  return result.config;
+  return loadAndValidateConfigFile(configPath);
 }
 
-/**
- * Send a JSON HTTP response.
- * @param {http.ServerResponse} res
- * @param {number} statusCode
- * @param {unknown} body
- */
 function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
@@ -96,48 +76,135 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-/**
- * Build an OpenAI-compatible error envelope for server-level responses.
- * @param {string} message
- * @param {string} code
- * @returns {object}
- */
-function buildErrorEnvelope(message, code) {
-  return {
-    error: {
-      message,
-      type: 'budget_governor_error',
-      code,
-      param: null,
-      run_id: null,
-      details: null
-    }
-  };
-}
-
-/**
- * Create the HTTP server instance after validating startup configuration.
- * @param {object} [options]
- * @param {string} [options.configPath]
- * @param {string} [options.host]
- * @param {string | number} [options.port]
- * @param {(level: 'info' | 'error', event: string, fields?: Record<string, unknown>) => void} [options.log]
- */
 export function createAppServer({
   configPath = process.env.CONFIG_PATH || DEFAULT_CONFIG_PATH,
   host = DEFAULT_HOST,
   port = process.env.PORT,
+  upstreamBaseUrl = process.env.UPSTREAM_BASE_URL || DEFAULT_UPSTREAM_BASE_URL,
+  upstreamApiKey = process.env.UPSTREAM_API_KEY || '',
+  mockUpstream = process.env.MOCK_UPSTREAM === 'true',
+  demoEnabled = process.env.DEMO_ENABLED !== 'false',
+  watchConfig = true,
+  uiHtmlPath = DEFAULT_UI_PATH,
+  evictIntervalMs = DEFAULT_EVICT_INTERVAL_MS,
+  upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+  now = () => Date.now(),
   log = defaultLog
 } = {}) {
-  const config = loadAndValidateConfig(configPath);
+  const initialConfig = loadAndValidateConfig(configPath);
   const listenPort = parsePort(port);
 
+  if (!mockUpstream) {
+    validateUpstreamUrlSyntax(upstreamBaseUrl);
+  }
+
+  let cachedUiHtml = '';
+  try {
+    cachedUiHtml = fs.readFileSync(uiHtmlPath, 'utf8');
+  } catch (err) {
+    throw new Error(`Failed to read dashboard UI at "${uiHtmlPath}": ${err.message}`);
+  }
+
+  const extraSecrets = upstreamApiKey ? [upstreamApiKey] : [];
+  const events = createEventHub({ now, extraSecrets });
+
+  const governor = createGovernor({
+    config: initialConfig,
+    now,
+    onEvent: (evt) => {
+      events.emit(evt);
+    }
+  });
+
+  const configStore = createConfigStore({
+    configPath,
+    governor,
+    events,
+    log
+  });
+
+  const mockServer = createMockUpstream();
+  const demoOverrides = new Map();
+  const runIdResolver = createRunIdResolver({ now });
+
+  let boundPort = 0;
+
+  async function ensureMockUpstream() {
+    if (!mockServer.getUrl()) {
+      await mockServer.start();
+    }
+    return mockServer.getUrl();
+  }
+
+  const proxyHandler = createProxyHandler({
+    governor,
+    runIdResolver,
+    events,
+    getUpstreamConfig: () => ({
+      mockUpstream,
+      upstreamBaseUrl,
+      upstreamApiKey
+    }),
+    getMockUpstreamUrl: () => mockServer.getUrl() || '',
+    demoOverrides,
+    upstreamTimeoutMs,
+    now,
+    log
+  });
+
+  const demoRunner = createDemoRunner({
+    getProxyBaseUrl: () => `http://127.0.0.1:${boundPort}`,
+    ensureMockUpstream,
+    demoOverrides,
+    governor,
+    isDemoEnabled: () => demoEnabled,
+    now
+  });
+
+  let activeRequests = 0;
+
   const server = http.createServer((req, res) => {
+    activeRequests += 1;
+    let countedDown = false;
+    const onRequestDone = () => {
+      if (!countedDown) {
+        countedDown = true;
+        activeRequests = Math.max(0, activeRequests - 1);
+      }
+    };
+    res.once('close', onRequestDone);
+    res.once('finish', onRequestDone);
+
     let pathname = '/';
     try {
       pathname = new URL(req.url || '/', 'http://localhost').pathname;
     } catch {
-      sendJson(res, 400, buildErrorEnvelope('Malformed request URL.', 'INVALID_REQUEST'));
+      sendJson(res, 400, buildErrorBody({ message: 'Malformed request URL.', code: 'INVALID_REQUEST' }));
+      return;
+    }
+
+    if (pathname === '/') {
+      if (req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(cachedUiHtml)
+        });
+        res.end(cachedUiHtml);
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end();
+        return;
+      }
+      sendJson(
+        res,
+        405,
+        buildErrorBody({
+          message: `Method ${req.method} is not allowed on /.`,
+          code: 'METHOD_NOT_ALLOWED'
+        })
+      );
       return;
     }
 
@@ -154,21 +221,130 @@ export function createAppServer({
       sendJson(
         res,
         405,
-        buildErrorEnvelope(`Method ${req.method} is not allowed on /healthz.`, 'METHOD_NOT_ALLOWED')
+        buildErrorBody({
+          message: `Method ${req.method} is not allowed on /healthz.`,
+          code: 'METHOD_NOT_ALLOWED'
+        })
       );
       return;
     }
 
-    sendJson(res, 404, buildErrorEnvelope(`Route ${req.method} ${pathname} not found.`, 'NOT_FOUND'));
+    if (pathname === '/api/events') {
+      if (req.method !== 'GET') {
+        sendJson(
+          res,
+          405,
+          buildErrorBody({
+            message: `Method ${req.method} is not allowed on /api/events.`,
+            code: 'METHOD_NOT_ALLOWED'
+          })
+        );
+        return;
+      }
+      events.handleSse(req, res);
+      return;
+    }
+
+    if (pathname === '/api/state') {
+      if (req.method !== 'GET') {
+        sendJson(
+          res,
+          405,
+          buildErrorBody({
+            message: `Method ${req.method} is not allowed on /api/state.`,
+            code: 'METHOD_NOT_ALLOWED'
+          })
+        );
+        return;
+      }
+      const hubSnap = events.getSnapshot();
+      sendJson(res, 200, {
+        config: governor.getConfig(),
+        runs: governor.snapshot(),
+        events: hubSnap.events,
+        blocked: hubSnap.blocked,
+        sseClients: hubSnap.sseClients,
+        mockUpstream,
+        demoEnabled
+      });
+      return;
+    }
+
+    if (pathname === '/api/demo/run') {
+      if (req.method !== 'POST') {
+        sendJson(
+          res,
+          405,
+          buildErrorBody({
+            message: `Method ${req.method} is not allowed on /api/demo/run.`,
+            code: 'METHOD_NOT_ALLOWED'
+          })
+        );
+        return;
+      }
+      void demoRunner.handleRun(req, res);
+      return;
+    }
+
+    if (pathname === '/v1/chat/completions') {
+      if (req.method !== 'POST') {
+        sendJson(
+          res,
+          405,
+          buildErrorBody({
+            message: `Method ${req.method} is not allowed on /v1/chat/completions.`,
+            code: 'METHOD_NOT_ALLOWED'
+          })
+        );
+        return;
+      }
+      void proxyHandler.handleChatCompletions(req, res);
+      return;
+    }
+
+    if (pathname === '/v1/models') {
+      if (req.method !== 'GET') {
+        sendJson(
+          res,
+          405,
+          buildErrorBody({
+            message: `Method ${req.method} is not allowed on /v1/models.`,
+            code: 'METHOD_NOT_ALLOWED'
+          })
+        );
+        return;
+      }
+      void proxyHandler.handleModels(req, res);
+      return;
+    }
+
+    sendJson(
+      res,
+      404,
+      buildErrorBody({
+        message: `Route ${req.method} ${pathname} not found.`,
+        code: 'NOT_FOUND'
+      })
+    );
   });
 
+  let evictTimer = null;
   let stopPromise = null;
 
-  /**
-   * Bind and start listening on host:port.
-   * @returns {Promise<{ host: string, port: number }>}
-   */
-  function start() {
+  async function start() {
+    if (mockUpstream) {
+      await ensureMockUpstream();
+    }
+
+    if (watchConfig) {
+      configStore.startWatching();
+    }
+
+    evictTimer = setInterval(() => {
+      governor.evictIdle(now());
+    }, evictIntervalMs);
+    evictTimer.unref();
+
     return new Promise((resolve, reject) => {
       const onError = (err) => {
         server.off('listening', onListening);
@@ -177,7 +353,7 @@ export function createAppServer({
       const onListening = () => {
         server.off('error', onError);
         const addr = server.address();
-        const boundPort = typeof addr === 'object' && addr !== null ? addr.port : listenPort;
+        boundPort = typeof addr === 'object' && addr !== null ? addr.port : listenPort;
         resolve({ host, port: boundPort });
       };
 
@@ -187,46 +363,65 @@ export function createAppServer({
     });
   }
 
-  /**
-   * Gracefully close the HTTP server (idempotent).
-   * @returns {Promise<void>}
-   */
   function stop() {
     if (stopPromise !== null) {
       return stopPromise;
     }
 
-    stopPromise = new Promise((resolve, reject) => {
-      if (!server.listening) {
-        resolve();
-        return;
+    stopPromise = (async () => {
+      if (evictTimer !== null) {
+        clearInterval(evictTimer);
+        evictTimer = null;
       }
+      configStore.close();
+      await demoRunner.stop();
+      events.close();
 
-      const forceTimer = setTimeout(() => {
-        server.closeAllConnections?.();
-      }, SHUTDOWN_TIMEOUT_MS);
-      forceTimer.unref();
-
-      server.closeIdleConnections?.();
-      server.close((err) => {
-        clearTimeout(forceTimer);
-        if (err) {
-          reject(err);
+      await new Promise((resolve, reject) => {
+        if (!server.listening) {
+          resolve();
           return;
         }
-        resolve();
+
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, SHUTDOWN_TIMEOUT_MS);
+        forceTimer.unref();
+
+        server.close((err) => {
+          clearTimeout(forceTimer);
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve();
+        });
+        server.closeIdleConnections?.();
+        if (activeRequests === 0) {
+          server.closeAllConnections?.();
+        }
       });
-    });
+
+      await mockServer.stop();
+    })();
 
     return stopPromise;
   }
 
-  return { server, config, log, start, stop };
+  return {
+    server,
+    config: governor.getConfig(),
+    governor,
+    events,
+    configStore,
+    mockUpstream: mockServer,
+    demoRunner,
+    log,
+    start,
+    stop
+  };
 }
 
-/**
- * Run the server process when invoked as the CLI entrypoint.
- */
 async function main() {
   let app;
   try {
@@ -257,7 +452,7 @@ async function main() {
     app.log('info', 'server.started', {
       host: bound.host,
       port: bound.port,
-      defaultModel: app.config.defaultModel,
+      defaultModel: app.governor.getConfig().defaultModel,
       mockUpstream: process.env.MOCK_UPSTREAM === 'true'
     });
   } catch (err) {

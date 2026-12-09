@@ -1,6 +1,6 @@
 # Budget Governor: Specification
 
-> Status: **Draft for review.** No source code exists yet. Implementation starts only after this spec is approved.
+> Status: **Ready for final approval.** Audited against infrastructure, streaming, security, and free-tier constraints. Implementation starts only after go-ahead for Milestone 1.
 
 ## 1. Product Summary
 
@@ -28,7 +28,7 @@ A **run** is one agent execution, identified by the `X-Run-Id` request header (o
 ### 2.1 Zero paid infrastructure and zero third-party packages
 
 - **Runtime:** Node.js 22+, ESM only (`"type": "module"`).
-- **Allowed:** built-in modules only: `node:http`, `node:crypto`, `node:fs`, `node:path`, `node:url`, `node:test`, `node:assert/strict`, native `fetch`, `AbortController`, `--env-file`.
+- **Allowed:** built-in modules only: `node:http`, `node:crypto`, `node:dns/promises` (for `src/proxy/` SSRF validation only), `node:fs`, `node:path`, `node:url`, `node:test`, `node:assert/strict`, native `fetch`, `AbortController`, `--env-file-if-exists`.
 - **Forbidden:** any `dependencies` or `devDependencies` in `package.json`. No bundler, no transpiler, no UI framework.
 - **Why:** fast cold start and RAM well under Render's 512 MB free-tier ceiling.
 
@@ -36,9 +36,10 @@ Env-file note: `npm start` uses `--env-file-if-exists=.env` (Node 22.9+) so the 
 
 ### 2.2 Upstream compatibility and $0 live testing
 
-- Any OpenAI-compatible upstream via `UPSTREAM_BASE_URL`.
+- Any OpenAI-compatible upstream via `UPSTREAM_BASE_URL` (env-only; validated against SSRF rules in §7.2).
 - **Default upstream:** `https://generativelanguage.googleapis.com/v1beta/openai` (Gemini's OpenAI-compatible endpoint).
-- **Free-tier models listed in the default pricing table:** `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-hydrogen`.
+- **Path joining rule:** `UPSTREAM_BASE_URL` already includes its API version prefix (e.g. `/v1beta/openai` for Gemini, `/v1` for OpenAI). The proxy strips trailing slashes on `UPSTREAM_BASE_URL` and maps incoming routes directly: `POST /v1/chat/completions` → `${UPSTREAM_BASE_URL}/chat/completions`, `GET /v1/models` → `${UPSTREAM_BASE_URL}/models`.
+- **Free-tier models listed in the default pricing table:** `gemini-3.5-flash-lite` (default), `gemini-3.8-flash`, `gemini-4-hydrogen`.
 - **Built-in mock upstream** (`MOCK_UPSTREAM=true`): a local, deterministic OpenAI-compatible server. Tests, evals, the public demo, and the Render deployment can all run at **$0 with zero quota burn**.
 - Model IDs and prices in `governor.config.json` are **editable data, not code**. They must be verified against the provider's current docs before any real-money use.
 
@@ -102,20 +103,23 @@ Agent ──HTTP──▶ src/proxy ──▶ src/governor (pure decisions)
 
 ### 3.2 `src/governor/`: pure policy and accounting engine
 
-**Purity rule:** zero imports of `node:http`, `node:fs`, `node:net`, or timers. The only allowed built-in is `node:crypto` (hashing). Time is **injected** (`now: () => ms`) so every policy is deterministic under test.
+**Purity rule:** zero imports of `node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`, `Date.now()`, `setTimeout`, or `setInterval`. The only allowed built-in is `node:crypto` (hashing). Time is **injected** (`now: () => ms`) so every policy is deterministic under test.
 
 **Facade:**
 
 ```js
 const gov = createGovernor({ config, now });
 
-gov.preflight({ runId, model, messages, maxTokens })
-  // -> { allow: true, estimate }
-  // -> { allow: false, status, code, message, details }
+gov.preflight({ runId, model, messages, maxTokens, budgetOverrideMicroUsd })
+  // -> { allow: true, estimate, remainingMicroUsd, spentMicroUsd }
+  // -> { allow: false, status, code, message, details, spentMicroUsd, remainingMicroUsd }
 
-gov.recordUsage(runId, { model, promptTokens, completionTokens, estimated })
-gov.checkStreamProgress(runId, { model, promptTokens, completionTokensSoFar })
+gov.beginStream(runId, streamId, estimatedInputMicroUsd)
+gov.checkStreamProgress(runId, { model, promptTokens, completionTokensSoFar, streamId })
   // -> { abort: false } | { abort: true, code: 'BUDGET_EXCEEDED', ... }
+gov.recordUsage(runId, { model, promptTokens, completionTokens, estimated, streamId })
+gov.endStream(runId, streamId)
+gov.evictIdle(nowMs)    // enforces MAX_STORED_RUNS = 200 and idle TTL
 gov.snapshot()          // all runs, bounded
 gov.getRun(runId)
 gov.updateConfig(cfg)   // atomic swap; keeps existing ledgers
@@ -125,35 +129,48 @@ gov.updateConfig(cfg)   // atomic swap; keeps existing ledgers
 
 | Component | Behavior |
 |---|---|
-| **Cost calculator** | `cost = ceil(promptTokens × inputPricePerMTok + completionTokens × outputPricePerMTok)` in **integer micro-USD**, so there is no float drift in the ledger. Unknown model: use `modelPricing["*"]` if present, else the `defaultModel` pricing, and flag `pricingFallback: true` on the event. |
-| **Cost ledger** | Per run: `promptTokens`, `completionTokens`, `costMicroUsd`, `calls`, `blockedCalls`, `startedAt`, `lastActivityAt`, `status`. Idle runs are evicted (§8). |
-| **Sliding-window rate limiter** | Per run, a deque of call timestamps in the last 60,000 ms. Allow if count < `maxCallsPerMinute`. On block, report `retryAfterMs` (when the oldest timestamp leaves the window). |
-| **Loop detector** | Normalize the last turn (trim, collapse whitespace, include role, tool name and arguments), then SHA-256 it with the model name. Keep the last `loopThreshold` hashes per run. If the newest `loopThreshold` consecutive hashes are identical, block with `LOOP_DETECTED`. A different hash resets the streak. Also hashes the full normalized message array to catch full-context repeats. |
+| **Cost calculator** | Converts `inputPerMTokUsd` and `outputPerMTokUsd` once at config load into integer micro-USD per million tokens (`microUsdPerMTok = Math.round(usdPerMTok * 1_000_000)`), then computes `ceil((promptTokens * inputMicroUsdPerMTok + completionTokens * outputMicroUsdPerMTok) / 1_000_000)` using exact integer (`BigInt`) math so JS float drift never causes off-by-1 µUSD errors. Unknown model: use `modelPricing["*"]` if present, else `defaultModel` pricing, and flag `pricingFallback: true` on the event. |
+| **Cost ledger** | Per run: `promptTokens`, `completionTokens`, `costMicroUsd`, `inFlightMicroUsd`, `calls`, `blockedCalls`, `startedAt`, `lastActivityAt`, `status` (`"active" \| "blocked" \| "idle"`). Bounded to `MAX_STORED_RUNS = 200`; idle runs evicted (§8). |
+| **Sliding-window rate limiter** | Per run, a deque of call timestamps in the last 60,000 ms (bounded to `maxCallsPerMinute + 1`). Allow if count < `maxCallsPerMinute`. On block, report `retryAfterMs` (when the oldest timestamp leaves the window). |
+| **Loop detector** | Hashes `model` + normalized **last turn signature** (SHA-256). Hashing the full `messages` array would never match when an agent appends an error each turn, while hashing only `system` would false-positive on turn `loopThreshold`. Therefore: strip `system`/`developer` messages (unless no non-system messages exist); if the last message is `role: "tool"`, concatenate the immediately preceding `assistant` message's normalized `tool_calls` (`name` + normalized `arguments`, stripping ephemeral `tool_call_id`/`id`) plus all trailing consecutive `tool` messages (`role`, `name`, normalized `content`); otherwise normalize the last message (`role`, text content, and `tool_calls` without `id`). Normalize text by trimming, collapsing `\s+` to one space, and extracting text blocks from content arrays. Keep the last `loopThreshold` hashes per run (`RingBuffer`); block with `LOOP_DETECTED` when the incoming hash matches the previous `loopThreshold - 1` consecutive hashes (i.e., blocked on the `loopThreshold`-th identical turn). A different hash resets the streak, and a blocked call does not overwrite the streak or block a genuinely different next turn. |
 | **Failure-mode policy** | `fail_closed`: if the governor throws internally, reject (`503 GOVERNOR_ERROR`). `fail_open`: log the error, skip enforcement, forward the call, and emit a `governor.error` event. Failure mode governs *governor* faults. Upstream outages always return `UPSTREAM_UNAVAILABLE`. |
 
-**Preflight order** (cheapest and most deterministic first): rate limit, loop, budget. Budget check: block if `spent + estimatedInputCost > maxUsdPerRun`. The output side is enforced mid-stream and after the response (§3.3).
+**Preflight order** (cheapest and most deterministic first): rate limit, loop, budget. Budget check: block if `spentMicroUsd + inFlightMicroUsd + estimatedInputMicroUsd > limitMicroUsd`. The output side is enforced mid-stream and after the response (§3.3).
 
 ### 3.3 `src/proxy/`: HTTP and SSE pass-through
 
-**Endpoints**
-- `POST /v1/chat/completions`: `stream: false` and `stream: true`.
-- `GET /v1/models`: forwarded to upstream, with a static fallback list built from `modelPricing` keys if upstream fails.
+**Endpoints & OpenAI SDK Compatibility**
+- `POST /v1/chat/completions`: accepts standard OpenAI SDK JSON requests (`model`, `messages`, optional `max_tokens` / `max_completion_tokens`, `stream: true`, `stream_options: { include_usage: true }`) and headers (`Authorization: Bearer ...`, `Content-Type: application/json`, optional `X-Run-Id`).
+- `GET /v1/models`: forwarded to `${UPSTREAM_BASE_URL}/models`, with a static fallback list built from `modelPricing` keys if upstream fails.
+- Other methods on `/v1/*` return `405 METHOD_NOT_ALLOWED`; unknown routes return `404 NOT_FOUND` — both using the OpenAI error envelope.
 
 **Request flow**
-1. Parse JSON body once (cap body at 1 MB; larger returns `413`).
-2. Resolve `runId` (§5.2). Resolve `model` (`body.model` or `defaultModel`).
-3. `governor.preflight(...)`. On deny, return the structured error **without contacting upstream**.
-4. Forward to upstream with a bounded timeout and an `AbortController` tied to client disconnect.
-5. Non-streaming: read the upstream JSON, call `recordUsage` with `usage` (or an estimate if missing), return the body unchanged.
-6. Streaming: see below.
+1. Read and parse JSON body once (cap at `MAX_BODY_BYTES = 1_048_576` bytes; larger returns `413 PAYLOAD_TOO_LARGE`; malformed JSON or missing `messages` array returns `400 INVALID_REQUEST`).
+2. Resolve `runId` (§5.2) and `model` (`body.model || defaultModel`); extract `maxTokens = body.max_completion_tokens ?? body.max_tokens`.
+3. Validate auth presence: when `MOCK_UPSTREAM !== "true"` and neither request `Authorization` nor `UPSTREAM_API_KEY` is present, return `401 MISSING_API_KEY` without contacting upstream.
+4. `governor.preflight(...)`. On deny, return the structured error + diagnostic headers **without contacting upstream**.
+5. Forward to `${UPSTREAM_BASE_URL}/chat/completions` with `redirect: "manual"`, a bounded timeout, and an `AbortController` tied to client disconnect. Strip hop-by-hop headers (`Host`, `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Content-Length`) and set `Accept-Encoding: identity` (also strip `Content-Encoding` / `Content-Length` from proxied responses after `fetch` decompression). Reject `3xx` upstream redirects as `502 UPSTREAM_UNAVAILABLE` (SSRF guard).
+6. Non-streaming: read upstream JSON, if `2xx` call `recordUsage` with `usage` (falling back per-field to deterministic `tokens.js` estimates if `usage` or fields are missing so `$0` is never recorded for non-empty responses), attach diagnostic headers, and return the body unchanged. Upstream `4xx` responses (e.g. bad key, invalid model) pass through unchanged.
+7. Streaming: see below.
+
+**Diagnostic headers**
+Every `/v1/chat/completions` response includes:
+- `X-Governor-Run-Id`: resolved run ID
+- `X-Governor-Spent-Usd`: formatted run spend in USD (e.g. `"0.012450"`, derived from integer micro-USD)
+- `X-Governor-Remaining-Usd`: `max(0, limitUsd - spentUsd)` formatted in USD
+- `X-Governor-Block-Reason`: present on all blocked/fault responses (`402`, `429`, `502`, `503`), equal to `error.code` (e.g. `BUDGET_EXCEEDED`, `RATE_LIMIT_EXCEEDED`, `LOOP_DETECTED`, `UPSTREAM_UNAVAILABLE`, `GOVERNOR_ERROR`)
+
+For non-streaming `200` responses, spend headers reflect post-call updated spend. For streaming `200` responses (headers flush before chunks), spend headers reflect pre-stream ledger spend.
 
 **Streaming (SSE pass-through)**
-- Forward each upstream chunk to the client as it arrives. The parser only *reads* the stream, it does not buffer or re-emit it.
-- If `stream_options.include_usage` is absent, the proxy **injects** `{"include_usage": true}` into the upstream request, so the final chunk carries authoritative usage.
-- While streaming, the proxy keeps a running estimate (`chars / 4` over `delta.content` and tool-call argument deltas) and calls `checkStreamProgress` periodically.
-- If the estimate crosses the budget, the proxy **aborts the upstream request**, writes one final SSE event containing an error object with `code: "BUDGET_EXCEEDED"`, then `data: [DONE]`, and closes. Headers are already sent, so the status stays `200`; the in-band error event is the signal.
-- When the real `usage` chunk arrives, it replaces the estimate (ledger is corrected, `estimated: false`).
-- If the stream ends or aborts without usage, the estimate is recorded with `estimated: true`.
+- Forward each upstream chunk to the client as it arrives (`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`). The parser in `sse.js` only *inspects* a side copy via an incremental UTF-8 `TextDecoder({ stream: true })` and line buffer (`MAX_SSE_LINE_BYTES = 1_048_576`) so JSON payloads split across TCP chunks never break parsing.
+- If `body.stream === true`, the proxy merges `stream_options: { ...(body.stream_options || {}), include_usage: true }` into the upstream payload so compliant upstreams emit the final `usage` chunk.
+- Before streaming starts, call `governor.beginStream(runId, streamId, estimatedInputMicroUsd)`. While streaming, accumulate delta character counts across `choices[].delta.content`, `choices[].delta.reasoning_content`, and `choices[].delta.tool_calls[].function.{name, arguments}` (`estimatedCompletionTokens = chars > 0 ? Math.ceil(chars / 4) : 0`), and call `checkStreamProgress` on each parsed delta chunk.
+- **Mid-stream budget cutoff:** If `checkStreamProgress` returns `{ abort: true }`, the proxy immediately stops forwarding further chunks (suppressing the overflowing chunk), calls `upstreamAbortController.abort("BUDGET_EXCEEDED")`, records estimated usage up to cutoff (`estimated: true`) and clears the active stream reservation, emits `call.blocked` (`BUDGET_EXCEEDED`), writes one final structured SSE error event:
+  `data: {"error":{"message":"...","type":"budget_governor_error","code":"BUDGET_EXCEEDED","param":null,"run_id":"...","details":{"spentUsd":...,"limitUsd":...,"abortedMidStream":true}}}`
+  followed by `data: [DONE]`, and closes the response. (HTTP status stays `200` because headers already flushed; the in-band SSE error event is the signal.)
+- **Authoritative usage vs fallback:** If any SSE `data:` JSON chunk contains `usage` (`prompt_tokens`, `completion_tokens`), `recordUsage` records it (`estimated: false`, falling back per-field if a field is omitted). If the stream ends (`[DONE]` or EOF) without `usage`, `recordUsage` records `(estimatedPromptTokens, estimatedCompletionTokens, estimated: true)` — guaranteeing streaming runs never record `$0` when tokens were processed.
+- **Client disconnect / upstream mid-stream fault:** If the client closes the connection early, abort `upstreamAbortController` and record partial estimated usage (`estimated: true`) so clients cannot dodge budget accounting by dropping the socket. If upstream fails/times out mid-stream after headers flush, record partial estimated usage, emit an SSE error event (`code: "UPSTREAM_UNAVAILABLE"`) + `data: [DONE]`, and close.
 
 **Error contract** (OpenAI-compatible envelope)
 
@@ -172,11 +189,15 @@ gov.updateConfig(cfg)   // atomic swap; keeps existing ledgers
 
 | `error.code` | HTTP | Trigger | Extra |
 |---|---|---|---|
-| `BUDGET_EXCEEDED` | **402** | Run spend plus estimate over `maxUsdPerRun` | `details.spentUsd`, `limitUsd` |
-| `RATE_LIMIT_EXCEEDED` | **429** | More than `maxCallsPerMinute` in 60 s | `Retry-After` header (seconds) |
-| `LOOP_DETECTED` | **429** | Same prompt hash `loopThreshold` times in a row | `details.repeatCount`, `promptHash` (first 12 hex chars) |
-| `UPSTREAM_UNAVAILABLE` | **502** | Upstream timeout, network error, or 5xx | `details.upstreamStatus` if known |
-| `GOVERNOR_ERROR` | **503** | Internal governor fault under `fail_closed` | none |
+| `BUDGET_EXCEEDED` | **402** | Run spend plus estimate over `maxUsdPerRun` (fails fast without OpenAI SDK `429` auto-retry loops) | `X-Governor-Block-Reason`, `details.spentUsd`, `limitUsd` |
+| `RATE_LIMIT_EXCEEDED` | **429** | More than `maxCallsPerMinute` in 60 s | `X-Governor-Block-Reason`, `Retry-After` (integer seconds ≥ 1) |
+| `LOOP_DETECTED` | **429** | Same turn hash `loopThreshold` times in a row | `X-Governor-Block-Reason`, `details.repeatCount`, `promptHash` (first 12 hex chars) |
+| `UPSTREAM_UNAVAILABLE` | **502** | Upstream timeout, network error, `3xx` redirect, or `5xx` | `X-Governor-Block-Reason`, `details.upstreamStatus` if known |
+| `GOVERNOR_ERROR` | **503** | Internal governor fault under `fail_closed` | `X-Governor-Block-Reason` |
+| `INVALID_REQUEST` / `INVALID_RUN_ID` | **400** | Malformed JSON, missing `messages`, or invalid `X-Run-Id` | Standard OpenAI error JSON |
+| `MISSING_API_KEY` | **401** | Live mode with neither `Authorization` nor `UPSTREAM_API_KEY` | Standard OpenAI error JSON |
+| `NOT_FOUND` / `METHOD_NOT_ALLOWED` | **404** / **405** | Unsupported route or HTTP method | Standard OpenAI error JSON |
+| `PAYLOAD_TOO_LARGE` | **413** | Request body exceeds `MAX_BODY_BYTES` (1 MB) | Standard OpenAI error JSON |
 
 Upstream 4xx responses (bad key, invalid request) are passed through **unchanged**, not wrapped.
 
@@ -213,8 +234,8 @@ The prices above are **placeholders** for tests and demos. Verify them against c
 | Var | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | Listen port (Render sets this) |
-| `UPSTREAM_BASE_URL` | Gemini OpenAI-compat URL | Upstream base |
-| `UPSTREAM_API_KEY` | unset | Optional server-managed key (see §9.5) |
+| `UPSTREAM_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | Env-only upstream base URL (validated against SSRF rules; never overridable via config/headers) |
+| `UPSTREAM_API_KEY` | unset | Optional server-managed key (env-only, see §9.5) |
 | `MOCK_UPSTREAM` | `false` locally, `true` on Render | Route all upstream traffic to the built-in mock |
 | `CONFIG_PATH` | `./governor.config.json` | Config file location |
 | `DEMO_ENABLED` | `true` | Enable `/api/demo/*` |
@@ -248,50 +269,64 @@ Event types: `run.started`, `call.allowed`, `call.completed`, `call.blocked`, `r
 
 - Each event has a monotonic `id`, a timestamp, and a `runId` where relevant.
 - `call.blocked` carries `code` and a human-readable `reason` (exact block reason).
-- The hub keeps the last **500** events in a ring buffer and supports `Last-Event-ID` replay on reconnect.
-- A heartbeat comment (`: ping`) is sent every 15 s. At most **50** concurrent SSE clients; extra connections get `503`.
+- The hub keeps the last `MAX_STORED_EVENTS = 500` events in a ring buffer and supports `Last-Event-ID` replay on reconnect.
+- A heartbeat comment (`: ping`) is sent every 15 s. At most `MAX_SSE_CLIENTS = 50` concurrent SSE clients; extra connections get `503`.
 
 ### 6.3 UI (single file, no build)
 - **Active runs table:** run ID, status, calls, tokens, USD spent, and a **budget progress bar** (green below 70%, amber 70 to 90%, red above 90%).
 - **Totals:** cumulative tokens and USD across runs.
 - **Blocked calls feed:** timestamp, run, code, and the exact reason.
 - **Config panel:** read-only display of the live config, with a "reloaded" flash on change.
-- **"Simulate Agent Run / Runaway Loop" panel:** three buttons: *Normal run*, *Budget-exceeded run*, *Loop-detected block*. Each triggers the server-side demo scenario; results appear live in the tables above.
+- **"Simulate Agent Run / Runaway Loop" panel:** three buttons: *Normal run*, *Budget-exceeded run*, *Loop-detected block*. Each triggers the server-side demo scenario even when no live API key is configured; results appear live in the tables above.
+- **XSS safety:** all dynamic fields (`runId`, `code`, `reason`, `model`) must be inserted via `textContent` / DOM properties — never `innerHTML`.
 - Theme: dark/light via `prefers-color-scheme`. Must work with JavaScript `EventSource` reconnects.
 
 ### 6.4 Demo simulator
-- Runs **server-side** against the built-in mock upstream, regardless of `UPSTREAM_BASE_URL`, so visitors need **no API key** and spend nothing.
+- Runs **server-side** against the built-in mock upstream, regardless of `UPSTREAM_BASE_URL` or whether an API key is configured, so visitors need **no API key** and spend nothing.
 - Uses real proxy code paths (calls its own `/v1/chat/completions`), so the dashboard shows genuine governor decisions.
-- Run IDs are prefixed `demo-`. Demo scenarios use a fixed small per-run budget through an **internal override** available only to the demo runner (never via a public header).
+- Run IDs are generated as `demo-<scenario>-<8hex>`. Demo scenarios use a fixed small per-run budget registered in an internal server-only `demoOverrides` map (bounded, cleared on finish/eviction, and never exposed or settable via public HTTP headers).
 - Scenarios: `normal` (several calls, completes under budget), `budget` (calls with large mock completions until a 402), `loop` (identical prompt repeated until `LOOP_DETECTED`).
-- Abuse limits: max 3 concurrent demo runs, 1 new demo per IP per 5 s, each demo capped at 25 calls.
+- Abuse limits: max 3 concurrent demo runs, 1 new demo per IP per 5 s (`MAX_DEMO_IP_ENTRIES = 500` bounded map with TTL pruning), each demo capped at 25 calls. When `DEMO_ENABLED=false`, `POST /api/demo/run` returns `403 DEMO_DISABLED`.
 
 ### 6.5 Mock upstream
 Deterministic OpenAI-compatible server: `POST /v1/chat/completions` (streaming and non-streaming), `GET /v1/models`. Token counts derive from request content (e.g. `ceil(chars/4)` for prompt) and from an optional `X-Mock-Completion-Tokens` header or `mock_completion_tokens` body field, so tests can assert **exact** expected costs. Supports injecting latency, 5xx errors, and omitting the usage chunk for fallback testing.
 
 ---
 
-## 7. Logging and Security Rules
+## 7. Security, Secret Hygiene, and SSRF Rules
 
-- **Never log** the `Authorization` header, API keys, or full request bodies. Logs contain run ID, model, token counts, cost, decision, and latency only.
-- The `Authorization` header is forwarded to upstream but is never written to any event, snapshot, error body, or log line.
-- Error details never echo upstream credentials.
-- Dashboard endpoints expose no secrets. Config contains pricing and limits only.
+### 7.1 Secret and log hygiene
+- **Never log, store, or emit** `Authorization`, `Proxy-Authorization`, `X-Api-Key`, `x-goog-api-key`, `Cookie`/`Set-Cookie`, API keys, query `?key=` params, or full request/prompt bodies.
+- Server logs contain only `runId`, `model`, token counts, cost, decision, status, and latency.
+- Incoming `Authorization` is forwarded only to the validated upstream and is stripped from all stored logs, telemetry events, `/api/state` snapshots, error bodies, `X-Governor-*` headers, and UI payloads.
+- If server-managed `UPSTREAM_API_KEY` is used, any occurrence of that secret is scrubbed before emitting diagnostic messages or logs.
+- Dashboard endpoints expose no secrets; `governor.config.json` holds pricing and limits only.
+
+### 7.2 Upstream SSRF prevention
+- `UPSTREAM_BASE_URL` may **only** be set via environment variable (never via `governor.config.json`, request headers, or query params).
+- Validated at startup (when `MOCK_UPSTREAM !== "true"`) and prior to upstream requests:
+  - Must parse as a valid `URL` with no embedded `username`/`password`, query string, or fragment.
+  - Scheme must be `https:`; `http:` is permitted **only** for explicit loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) for local dev/testing.
+  - Reject cloud metadata hosts (`metadata.google.internal`, `metadata.goog`) and private/link-local/unspecified IP ranges (`0.0.0.0/8`, `10.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`, and `127.0.0.0/8`/`::1` when reached via non-loopback hostnames).
+  - For non-loopback hostnames, resolve A/AAAA records via `node:dns/promises` (`dns.lookup(..., { all: true })`) and reject if any resolved address falls into those restricted ranges (blocking DNS-rebinding/internal probing).
+  - Upstream `fetch` calls enforce `redirect: "manual"`; any `3xx` redirect is aborted and mapped to `502 UPSTREAM_UNAVAILABLE` so redirects cannot pivot to metadata endpoints or leak credentials.
 
 ---
 
 ## 8. Memory Bounds (512 MB Budget)
 
-| Structure | Cap | Eviction |
+| Structure | Constant / Cap | Eviction |
 |---|---|---|
-| Telemetry event ring buffer | 500 events | Overwrite oldest |
-| Blocked-calls ring buffer | 200 entries | Overwrite oldest |
-| Tracked runs | 500 | Evict idle (> 1 h) first, then LRU |
+| Telemetry event ring buffer | `MAX_STORED_EVENTS = 500` | Overwrite oldest |
+| Blocked-calls ring buffer | `MAX_BLOCKED_EVENTS = 200` | Overwrite oldest |
+| Tracked runs | `MAX_STORED_RUNS = 200` | Evict idle (> 1 h) first, then LRU |
 | Per-run rate-limit timestamps | `maxCallsPerMinute + 1` | Drop timestamps older than 60 s |
 | Per-run loop hash history | `loopThreshold` entries | Shift oldest |
-| Request body | 1 MB | `413` |
-| SSE clients | 50 | `503` beyond cap |
-| Demo concurrency | 3 runs | Reject extras with `429` |
+| Request body | `MAX_BODY_BYTES = 1_048_576` (1 MB) | `413 PAYLOAD_TOO_LARGE` |
+| SSE parser line buffer | `MAX_SSE_LINE_BYTES = 1_048_576` (1 MB) | Abort stream (`502`) |
+| SSE clients | `MAX_SSE_CLIENTS = 50` | `503` beyond cap |
+| Demo IP throttle map | `MAX_DEMO_IP_ENTRIES = 500` | Prune expired (> 60 s), evict oldest |
+| Demo concurrency | 3 concurrent runs | Reject extras with `429` |
 
 Eviction runs on a single `setInterval` (in `src/server/`, unref'd), which calls into the pure governor (`governor.evictIdle(nowMs)`). The eval script also records `process.memoryUsage().rss` after a stress run and asserts it stays well below the cap.
 
@@ -301,7 +336,7 @@ Eviction runs on a single `setInterval` (in `src/server/`, unref'd), which calls
 
 ### 9.1 Hot-path proxy latency overhead
 A proxy adds a hop to every LLM call. LLM latency is typically hundreds of ms to seconds, so the budget is **< 5 ms p95 added overhead** (measured against calling the mock upstream directly).
-- **Decisions:** all governor work is synchronous in-memory O(1) per call (Map lookups, one SHA-256 over a short normalized string); no disk or network I/O on the hot path; the request JSON is parsed once; the non-streaming response body is forwarded as-is; streaming chunks are written through immediately and parsed on the side.
+- **Decisions:** all governor work is synchronous in-memory per call (Map lookups, tail-only turn extraction + one SHA-256 over a short normalized string); no disk or network I/O on the hot path; the request JSON is parsed once; the non-streaming response body is forwarded as-is; streaming chunks are written through immediately and parsed on the side.
 - **Cost accepted:** an extra TCP hop and JSON parse. Mitigated with keep-alive connections to upstream.
 
 ### 9.2 Streaming token accounting
@@ -343,14 +378,14 @@ Each milestone is a branch, merged only after review.
 ### Milestone 2: `feat/governor-core`
 - `src/governor/`: cost calculator, ledger, sliding-window RPM limiter, SHA-256 loop detector, failure-mode policy, ring buffer
 - `node:test` suite, with injected clock (no real sleeps)
-- **Done when:** all governor tests pass and a static check confirms **no `node:http` / `node:fs` imports** under `src/governor/`.
-- **Test cases (non-exhaustive):** exact cost for known token counts; unknown-model fallback; limit at exactly N calls and N+1; window slide releases a call after 60 s; loop blocks on the Nth identical turn and resets on a different one; whitespace-normalized prompts hash identically; `fail_open` vs `fail_closed` on injected fault; config swap preserves ledgers; eviction caps.
+- **Done when:** all governor tests pass and a static check confirms **no forbidden imports** (`node:http`, `node:https`, `node:net`, `node:dns`, `node:fs`, `node:child_process`, `node:timers`, `fetch`) under `src/governor/`.
+- **Test cases (non-exhaustive):** exact integer micro-USD cost for known token counts (including float-tricky values like `100 * 0.14`); unknown-model fallback; limit at exactly N calls and N+1; window slide releases a call after 60 s; loop blocks on the Nth identical turn (including trailing `tool_calls` + `tool` error turns with varying `tool_call_id`s), passes genuine multi-step progress (varying tool arguments or user queries), and resets on a different turn; whitespace-normalized prompts hash identically; `fail_open` vs `fail_closed` on injected fault; config swap preserves ledgers; eviction caps (`MAX_STORED_RUNS = 200`, `MAX_STORED_EVENTS = 500`).
 
 ### Milestone 3: `feat/proxy-and-dashboard`
-- Proxy (streaming and non-streaming), error contract, run-ID resolution
-- Event hub, `/api/events`, `/api/state`, dashboard UI, mock upstream, demo simulator
-- **Integration tests** against the mock upstream: allow path; 402/429 with correct codes and no upstream call; streaming pass-through byte fidelity; mid-stream abort; usage-chunk reconciliation; fallback estimate when usage is absent; upstream 5xx maps to `UPSTREAM_UNAVAILABLE`; client-disconnect aborts upstream; `Authorization` never appears in logs or events.
-- **Done when:** the demo's three scenarios produce the expected dashboard events.
+- Proxy (streaming and non-streaming), error contract, `X-Governor-*` diagnostic headers, run-ID resolution, SSRF startup/redirect validation
+- Event hub, `/api/events`, `/api/state`, dashboard UI (with XSS-safe rendering), mock upstream, demo simulator
+- **Integration tests** against the mock upstream: allow path with diagnostic headers; 402/429 with correct codes, `X-Governor-Block-Reason`, `Retry-After`, and no upstream call; OpenAI `stream_options.include_usage` injection; streaming pass-through byte fidelity (including split-chunk JSON); mid-stream abort (`BUDGET_EXCEEDED` SSE error + `[DONE]`); usage-chunk reconciliation; deterministic fallback estimate when usage is absent (never `$0`); upstream 5xx / 3xx redirect maps to `UPSTREAM_UNAVAILABLE`; client-disconnect aborts upstream and bills partial estimate; `Authorization` / API keys never appear in logs, events, or UI state; SSRF validator blocks metadata/private IPs and invalid schemes.
+- **Done when:** the demo's three scenarios produce the expected dashboard events with no API key.
 
 ### Milestone 4: `feat/evals-and-docs`
 - `npm run eval` (`scripts/eval.js`): deterministic, seeded, mock upstream only, exits non-zero on any failed gate.
@@ -363,18 +398,18 @@ Each milestone is a branch, merged only after review.
 | E1 | **Proxy overhead latency** | N = 2,000 sequential and concurrent non-streaming calls, proxy vs direct-to-mock, mock latency fixed | p95 added latency **< 5 ms** (report p50/p95/p99) |
 | E2 | **Cost accuracy** | Scripted runs with known mock token counts; compare ledger to hand-computed micro-USD | **Exact match** (0 µUSD difference) for usage-reported calls; documented ±tolerance for estimated streams |
 | E3 | **Budget enforcement** | Scripted runaway agent with growing completions | Run stops with `402`; final spend ≤ limit plus one call's worth; no upstream call after block |
-| E4 | **Loop enforcement** | Scripted agent repeating one prompt | Blocked exactly at the `loopThreshold`-th repeat |
+| E4 | **Loop enforcement** | Scripted agent repeating one prompt (and tool-error loop with varying `tool_call_id`s) | Blocked exactly on the `loopThreshold`-th identical turn; multi-step progress passes |
 | E5 | **Rate-limit enforcement** | Burst of `maxCallsPerMinute + k` calls | Exactly `k` calls get `429` |
 | E6 | **Isolation** | Interleaved runs | One run's block never affects another |
 | E7 | **Memory bound** | 10,000 distinct run IDs plus 50,000 events | RSS stays below an asserted ceiling (e.g. 200 MB); structures stay at their caps |
-| E8 | **Streaming fidelity** | Compare client-received bytes vs mock output | Identical, except the intentional mid-stream abort event |
+| E8 | **Streaming fidelity** | Compare client-received bytes vs mock output | Identical (with `stream_options.include_usage: true`), except the intentional mid-stream abort event |
 
 ---
 
 ## 11. Acceptance Criteria (v1 complete)
 
 1. `OPENAI_BASE_URL=http://localhost:3000/v1` is the only change an OpenAI-SDK agent needs.
-2. All four enforcement paths (`BUDGET_EXCEEDED`, `RATE_LIMIT_EXCEEDED`, `LOOP_DETECTED`, `UPSTREAM_UNAVAILABLE`) return the documented status and `error.code`.
+2. All five enforcement/fault paths (`BUDGET_EXCEEDED`, `RATE_LIMIT_EXCEEDED`, `LOOP_DETECTED`, `UPSTREAM_UNAVAILABLE`, `GOVERNOR_ERROR`) return the documented status, OpenAI error JSON envelope, `error.code`, and `X-Governor-*` diagnostic headers.
 3. `npm test` and `npm run eval` pass with **zero** third-party packages installed.
 4. The dashboard shows live runs, spend, budget bars, and block reasons, and the demo panel works with no API key.
 5. Editing `governor.config.json` changes limits without a restart.
@@ -384,8 +419,6 @@ Each milestone is a branch, merged only after review.
 
 ## 12. Open Questions for Review
 
-1. **Extra error code:** the spec adds `GOVERNOR_ERROR` (503) for `fail_closed` internal faults. Your list had four codes; is a fifth acceptable?
-2. **Loop status code:** `LOOP_DETECTED` is currently **429**. Would you prefer a different status?
-3. **Model IDs and pricing:** `gemini-3.8-flash` and `gemini-4-hydrogen` are used as given; the prices are placeholders. Please supply real prices if you want accuracy for live (non-mock) use.
-4. **Pre-flight budget check:** currently `spent + estimatedInputCost > limit`. Should it also reserve `max_tokens` worth of output cost (stricter, but may block calls that would have fit)?
-5. **Render default:** `render.yaml` defaults to `MOCK_UPSTREAM=true`. Confirm you want the public deployment to be mock-only until you flip it.
+1. **Model IDs and pricing:** `gemini-3.5-flash-lite`, `gemini-3.8-flash`, and `gemini-4-hydrogen` use placeholder prices in `governor.config.json`. Supply real prices before any live non-mock billing enforcement.
+2. **Pre-flight budget check:** confirmed as `spentMicroUsd + inFlightMicroUsd + estimatedInputMicroUsd > limitMicroUsd` (does not pre-reserve `max_tokens` output so generous `max_tokens` doesn't falsely block short turns; mid-stream cancellation guards output). Let me know if you prefer strict `max_tokens` reservation instead.
+3. **Render default:** `render.yaml` defaults to `MOCK_UPSTREAM=true`. Confirm you want the public deployment mock-only until you flip it.

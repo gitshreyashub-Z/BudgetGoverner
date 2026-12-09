@@ -93,13 +93,15 @@ export function createEventHub({
       });
     }
 
-    const frame = `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`;
-    for (const client of clients) {
-      if (client.writableEnded || client.destroyed) {
-        clients.delete(client);
-        continue;
+    if (clients.size > 0) {
+      const frame = `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`;
+      for (const client of clients) {
+        if (client.writableEnded || client.destroyed) {
+          clients.delete(client);
+          continue;
+        }
+        client.write(frame);
       }
-      client.write(frame);
     }
 
     return event;

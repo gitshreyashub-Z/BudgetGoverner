@@ -242,20 +242,31 @@ export function validateUpstreamUrlSyntax(rawUrl) {
   };
 }
 
+const URL_CACHE_TTL_MS = 30_000;
+const validatedUrlCache = new Map();
+
 /**
  * Validate `UPSTREAM_BASE_URL` against §7.2 SSRF rules (syntax + DNS rebinding checks).
  * @param {string} rawUrl
  * @param {{ lookup?: typeof dns.lookup }} [options]
  * @returns {Promise<string>} Normalized base URL without trailing slash.
  */
-export async function validateUpstreamUrl(rawUrl, { lookup = dns.lookup } = {}) {
+export async function validateUpstreamUrl(rawUrl, { lookup } = {}) {
+  if (!lookup) {
+    const cached = validatedUrlCache.get(rawUrl);
+    if (cached && Date.now() - cached.ts < URL_CACHE_TTL_MS) {
+      return cached.normalizedUrl;
+    }
+  }
+
   const { normalizedUrl, hostname, isExplicitLoopback, isIpLiteral } =
     validateUpstreamUrlSyntax(rawUrl);
 
+  const dnsLookup = lookup ?? dns.lookup;
   if (!isIpLiteral && !isExplicitLoopback) {
     let records;
     try {
-      records = await lookup(hostname, { all: true });
+      records = await dnsLookup(hostname, { all: true });
     } catch (err) {
       throw new Error(`Upstream DNS resolution failed for "${hostname}": ${err.message}`);
     }
@@ -269,6 +280,14 @@ export async function validateUpstreamUrl(rawUrl, { lookup = dns.lookup } = {}) 
         );
       }
     }
+  }
+
+  if (!lookup) {
+    while (validatedUrlCache.size >= 16) {
+      const oldest = validatedUrlCache.keys().next().value;
+      validatedUrlCache.delete(oldest);
+    }
+    validatedUrlCache.set(rawUrl, { normalizedUrl, ts: Date.now() });
   }
 
   return normalizedUrl;

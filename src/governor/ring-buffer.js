@@ -1,9 +1,9 @@
 /**
- * Fixed-capacity circular buffer that overwrites the oldest entry when full.
+ * Fixed-capacity circular buffer that grows lazily up to capacity and overwrites oldest when full.
  */
 export class RingBuffer {
   #capacity;
-  #items;
+  #items = [];
   #head = 0;
   #size = 0;
 
@@ -15,7 +15,6 @@ export class RingBuffer {
       throw new RangeError(`RingBuffer capacity must be an integer >= 1 (got ${capacity})`);
     }
     this.#capacity = capacity;
-    this.#items = new Array(capacity);
   }
 
   /** @returns {number} */
@@ -35,6 +34,12 @@ export class RingBuffer {
    * @returns {T}
    */
   push(item) {
+    if (this.#items.length < this.#capacity) {
+      this.#items.push(item);
+      this.#size = this.#items.length;
+      return item;
+    }
+
     if (this.#size < this.#capacity) {
       const writeIdx = (this.#head + this.#size) % this.#capacity;
       this.#items[writeIdx] = item;
@@ -60,14 +65,14 @@ export class RingBuffer {
     if (normalized < 0 || normalized >= this.#size) {
       return undefined;
     }
-    return this.#items[(this.#head + normalized) % this.#capacity];
+    return this.#items[(this.#head + normalized) % this.#items.length];
   }
 
   /**
    * Clear all entries and release references for GC.
    */
   clear() {
-    this.#items.fill(undefined);
+    this.#items = [];
     this.#head = 0;
     this.#size = 0;
   }
@@ -88,21 +93,18 @@ export class RingBuffer {
     const kept = current.length > newCapacity ? current.slice(current.length - newCapacity) : current;
 
     this.#capacity = newCapacity;
-    this.#items = new Array(newCapacity);
+    this.#items = kept;
     this.#head = 0;
-    this.#size = 0;
-
-    for (const item of kept) {
-      this.push(item);
-    }
+    this.#size = kept.length;
   }
 
   /**
    * Iterate oldest-to-newest without copying.
    */
   *[Symbol.iterator]() {
+    const len = this.#items.length;
     for (let i = 0; i < this.#size; i += 1) {
-      yield this.#items[(this.#head + i) % this.#capacity];
+      yield this.#items[(this.#head + i) % len];
     }
   }
 
@@ -111,9 +113,10 @@ export class RingBuffer {
    * @returns {unknown[]}
    */
   toArray() {
+    const len = this.#items.length;
     const out = new Array(this.#size);
     for (let i = 0; i < this.#size; i += 1) {
-      out[i] = this.#items[(this.#head + i) % this.#capacity];
+      out[i] = this.#items[(this.#head + i) % len];
     }
     return out;
   }

@@ -327,6 +327,8 @@ export function createAppServer({
       })
     );
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   let evictTimer = null;
   let stopPromise = null;

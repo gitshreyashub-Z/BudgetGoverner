@@ -312,7 +312,9 @@ export function createProxyHandler({
       pricingFallback: Boolean(preflight.pricingFallback),
       estimatedPromptTokens: preflight.estimate?.promptTokens ?? 0
     });
-    emitRunUpdated(runId);
+    if (wasNewRun) {
+      emitRunUpdated(runId);
+    }
 
     const clientController = new AbortController();
     let responseCompleted = false;

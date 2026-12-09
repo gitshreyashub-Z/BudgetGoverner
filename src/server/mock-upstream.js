@@ -237,6 +237,8 @@ export function createMockUpstream({ defaultModels = ['gemini-3.5-flash-lite', '
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }));
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   function start() {
     if (boundPort > 0) {

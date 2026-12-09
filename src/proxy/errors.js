@@ -7,17 +7,21 @@ import { formatMicroUsd } from '../governor/pricing.js';
  * @returns {string}
  */
 export function redactSecrets(text, extraSecrets = []) {
-  if (typeof text !== 'string') {
+  if (typeof text !== 'string' || text.length === 0) {
     return '';
   }
 
-  let safe = text
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/([?&](?:api_?key|key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
+  let safe = text;
+  if (/bearer\s+|[?&](?:api_?key|key|token)=|\b(?:sk-|AIza)/i.test(text)) {
+    safe = safe
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+      .replace(/([?&](?:api_?key|key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
+  }
 
-  for (const secret of extraSecrets) {
-    if (typeof secret === 'string' && secret.length >= 4) {
+  for (let i = 0; i < extraSecrets.length; i += 1) {
+    const secret = extraSecrets[i];
+    if (typeof secret === 'string' && secret.length >= 4 && safe.includes(secret)) {
       safe = safe.split(secret).join('[REDACTED]');
     }
   }

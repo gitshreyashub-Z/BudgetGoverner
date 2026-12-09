@@ -120,13 +120,13 @@ Check items off as they are completed and reviewed.
 - [x] End-to-end integration tests passing
 
 ### Milestone 4: `feat/evals-and-docs`
-- [ ] `npm run eval` with gates E1 to E8 (SPEC §10)
-- [ ] Proxy overhead p95 < 5 ms verified
-- [ ] Exact cost accuracy verified
-- [ ] Loop, budget, and rate-limit enforcement verified on scripted runaway agents
-- [ ] Memory bound verified
-- [ ] Final `README.md` (quick start, config, error codes, Render deploy, tradeoffs)
-- [ ] Deployed to Render free tier; `/healthz` and demo verified
+- [x] `npm run eval` with gates E1 to E8 (SPEC §10)
+- [x] Proxy overhead p95 < 5 ms verified
+- [x] Exact cost accuracy verified
+- [x] Loop, budget, and rate-limit enforcement verified on scripted runaway agents
+- [x] Memory bound verified
+- [x] Final `README.md` (quick start, config, error codes, Render deploy, tradeoffs)
+- [ ] Deployed to Render free tier; `/healthz` and demo verified (awaiting live Render deploy)
 
 ## Definition of done (every milestone)
 

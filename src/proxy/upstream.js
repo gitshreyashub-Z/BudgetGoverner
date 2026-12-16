@@ -12,6 +12,8 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254'
 ]);
 
+const PROXY_INTERNAL_REQUEST_HEADERS = new Set(['x-upstream-provider']);
+
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'host',
   'connection',
@@ -317,7 +319,7 @@ export function buildUpstreamHeaders({ incomingHeaders = {}, upstreamApiKey = ''
   for (const [rawKey, rawVal] of Object.entries(incomingHeaders)) {
     if (rawVal === undefined) continue;
     const key = rawKey.toLowerCase();
-    if (HOP_BY_HOP_REQUEST_HEADERS.has(key)) continue;
+    if (HOP_BY_HOP_REQUEST_HEADERS.has(key) || PROXY_INTERNAL_REQUEST_HEADERS.has(key)) continue;
     out[key] = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal);
   }
 

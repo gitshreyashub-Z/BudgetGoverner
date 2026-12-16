@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createGovernor } from '../governor/index.js';
 import { buildErrorBody } from '../proxy/errors.js';
 import { createProxyHandler } from '../proxy/handler.js';
+import { buildProviderUrls, parseProxyRoute } from '../proxy/providers.js';
 import { createRunIdResolver } from '../proxy/run-id.js';
 import {
   DEFAULT_UPSTREAM_BASE_URL,
@@ -82,6 +83,9 @@ export function createAppServer({
   port = process.env.PORT,
   upstreamBaseUrl = process.env.UPSTREAM_BASE_URL || DEFAULT_UPSTREAM_BASE_URL,
   upstreamApiKey = process.env.UPSTREAM_API_KEY || '',
+  providerUrls = undefined,
+  providerApiKeys = undefined,
+  autoRouteProviders = process.env.AUTO_ROUTE_PROVIDERS !== 'false',
   mockUpstream = process.env.MOCK_UPSTREAM === 'true',
   demoEnabled = process.env.DEMO_ENABLED !== 'false',
   watchConfig = true,
@@ -93,9 +97,20 @@ export function createAppServer({
 } = {}) {
   const initialConfig = loadAndValidateConfig(configPath);
   const listenPort = parsePort(port);
+  const resolvedProviderUrls = buildProviderUrls(process.env, providerUrls);
+  const resolvedProviderApiKeys = {
+    gemini: process.env.GEMINI_UPSTREAM_API_KEY || '',
+    openai: process.env.OPENAI_UPSTREAM_API_KEY || '',
+    groq: process.env.GROQ_UPSTREAM_API_KEY || '',
+    openrouter: process.env.OPENROUTER_UPSTREAM_API_KEY || '',
+    ...(providerApiKeys || {})
+  };
 
   if (!mockUpstream) {
     validateUpstreamUrlSyntax(upstreamBaseUrl);
+    for (const url of Object.values(resolvedProviderUrls)) {
+      validateUpstreamUrlSyntax(url);
+    }
   }
 
   let cachedUiHtml = '';
@@ -105,7 +120,9 @@ export function createAppServer({
     throw new Error(`Failed to read dashboard UI at "${uiHtmlPath}": ${err.message}`);
   }
 
-  const extraSecrets = upstreamApiKey ? [upstreamApiKey] : [];
+  const extraSecrets = [upstreamApiKey, ...Object.values(resolvedProviderApiKeys)].filter(
+    (val) => typeof val === 'string' && val.length > 0
+  );
   const events = createEventHub({ now, extraSecrets });
 
   const governor = createGovernor({
@@ -143,7 +160,10 @@ export function createAppServer({
     getUpstreamConfig: () => ({
       mockUpstream,
       upstreamBaseUrl,
-      upstreamApiKey
+      upstreamApiKey,
+      providerUrls: resolvedProviderUrls,
+      providerApiKeys: resolvedProviderApiKeys,
+      autoRouteProviders
     }),
     getMockUpstreamUrl: () => mockServer.getUrl() || '',
     demoOverrides,
@@ -286,35 +306,36 @@ export function createAppServer({
       return;
     }
 
-    if (pathname === '/v1/chat/completions') {
-      if (req.method !== 'POST') {
-        sendJson(
-          res,
-          405,
-          buildErrorBody({
-            message: `Method ${req.method} is not allowed on /v1/chat/completions.`,
-            code: 'METHOD_NOT_ALLOWED'
-          })
-        );
+    const proxyRoute = parseProxyRoute(pathname);
+    if (proxyRoute) {
+      if (proxyRoute.endpoint === 'chat_completions') {
+        if (req.method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            buildErrorBody({
+              message: `Method ${req.method} is not allowed on ${pathname}.`,
+              code: 'METHOD_NOT_ALLOWED'
+            })
+          );
+          return;
+        }
+        void proxyHandler.handleChatCompletions(req, res, proxyRoute);
         return;
       }
-      void proxyHandler.handleChatCompletions(req, res);
-      return;
-    }
 
-    if (pathname === '/v1/models') {
       if (req.method !== 'GET') {
         sendJson(
           res,
           405,
           buildErrorBody({
-            message: `Method ${req.method} is not allowed on /v1/models.`,
+            message: `Method ${req.method} is not allowed on ${pathname}.`,
             code: 'METHOD_NOT_ALLOWED'
           })
         );
         return;
       }
-      void proxyHandler.handleModels(req, res);
+      void proxyHandler.handleModels(req, res, proxyRoute);
       return;
     }
 

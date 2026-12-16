@@ -52,11 +52,12 @@ describe('run-id resolver', () => {
 describe('secret redaction & diagnostic headers', () => {
   it('strips bearer tokens, API keys, and query keys', () => {
     const raw =
-      'Failed calling https://api.example.com?key=AIzaSecretValue999 with Authorization: Bearer tok_abc.def_123 and sk-proj-secret12345';
+      'Failed calling https://api.example.com?key=AIzaSecretValue999 with Authorization: Bearer tok_abc.def_123, sk-proj-secret12345, and gsk_groqSecret98765';
     const clean = redactSecrets(raw, ['custom-secret-token']);
     assert.equal(clean.includes('AIzaSecretValue999'), false);
     assert.equal(clean.includes('tok_abc.def_123'), false);
     assert.equal(clean.includes('sk-proj-secret12345'), false);
+    assert.equal(clean.includes('gsk_groqSecret98765'), false);
     assert.match(clean, /\[REDACTED\]/);
   });
 

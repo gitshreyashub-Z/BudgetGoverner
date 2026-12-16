@@ -12,11 +12,11 @@ export function redactSecrets(text, extraSecrets = []) {
   }
 
   let safe = text;
-  if (/bearer\s+|[?&](?:api_?key|key|token)=|\b(?:sk-|AIza)/i.test(text)) {
+  if (/bearer\s+|[?&](?:api_?key|key|token)=|\b(?:sk-|gsk_|AIza)/i.test(text)) {
     safe = safe
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
       .replace(/([?&](?:api_?key|key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
-      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
   }
 
   for (let i = 0; i < extraSecrets.length; i += 1) {
@@ -60,11 +60,15 @@ export function buildDiagnosticHeaders({
   runId = null,
   spentMicroUsd = 0,
   limitMicroUsd = 0,
-  blockCode = null
+  blockCode = null,
+  provider = null
 } = {}) {
   const headers = {};
   if (typeof runId === 'string' && runId.length > 0) {
     headers['X-Governor-Run-Id'] = runId;
+  }
+  if (typeof provider === 'string' && provider.length > 0) {
+    headers['X-Governor-Provider'] = provider;
   }
   const safeSpent = Number.isFinite(spentMicroUsd) ? Math.max(0, Math.trunc(spentMicroUsd)) : 0;
   const safeLimit = Number.isFinite(limitMicroUsd) ? Math.max(0, Math.trunc(limitMicroUsd)) : 0;

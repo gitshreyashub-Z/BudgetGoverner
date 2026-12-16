@@ -4,7 +4,7 @@
 
 ## 1. Product Summary
 
-Budget Governor is an OpenAI-compatible HTTP proxy that sits between an agent and an LLM API. With a single base-URL change (`OPENAI_BASE_URL=http://localhost:3000/v1`) it:
+Budget Governor is an OpenAI-compatible HTTP proxy that sits between an agent and OpenAI-compatible LLM APIs (Gemini, OpenAI, Groq, OpenRouter, and local Ollama). With a single base-URL change (`OPENAI_BASE_URL=http://localhost:3000/v1` or `http://localhost:3000/<provider>/v1`) it:
 
 - enforces a **per-run USD budget** and a **per-run calls-per-minute limit**,
 - detects **runaway agent loops** (the same prompt repeated N times),
@@ -18,7 +18,7 @@ A **run** is one agent execution, identified by the `X-Run-Id` request header (o
 - Multi-tenant auth, user accounts, or billing.
 - Persistence across restarts (all state is in memory by design).
 - Horizontal scale-out (documented as a tradeoff in §9, not built).
-- Endpoints other than `POST /v1/chat/completions` and `GET /v1/models`.
+- Endpoints other than `POST /{,<provider>/}v1/chat/completions` and `GET /{,<provider>/}v1/models` (no `/v1/embeddings`, `/v1/responses`, or native Anthropic `/v1/messages` translation; `sk-ant-*` keys return `400 UNSUPPORTED_PROVIDER`).
 - Exact tokenization. Estimates use a heuristic; upstream-reported usage is authoritative whenever available.
 
 ---
@@ -36,9 +36,9 @@ Env-file note: `npm start` uses `--env-file-if-exists=.env` (Node 22.9+) so the 
 
 ### 2.2 Upstream compatibility and $0 live testing
 
-- Any OpenAI-compatible upstream via `UPSTREAM_BASE_URL` (env-only; validated against SSRF rules in §7.2).
-- **Default upstream:** `https://generativelanguage.googleapis.com/v1beta/openai` (Gemini's OpenAI-compatible endpoint).
-- **Path joining rule:** `UPSTREAM_BASE_URL` already includes its API version prefix (e.g. `/v1beta/openai` for Gemini, `/v1` for OpenAI). The proxy strips trailing slashes on `UPSTREAM_BASE_URL` and maps incoming routes directly: `POST /v1/chat/completions` → `${UPSTREAM_BASE_URL}/chat/completions`, `GET /v1/models` → `${UPSTREAM_BASE_URL}/models`.
+- Any OpenAI-compatible upstream via `UPSTREAM_BASE_URL` or allowlisted per-provider overrides (`GEMINI_UPSTREAM_BASE_URL`, `OPENAI_UPSTREAM_BASE_URL`, `GROQ_UPSTREAM_BASE_URL`, `OPENROUTER_UPSTREAM_BASE_URL`, `OLLAMA_UPSTREAM_BASE_URL`; all env-only and validated against SSRF rules in §7.2).
+- **Default upstream:** `https://generativelanguage.googleapis.com/v1beta/openai` (Gemini's OpenAI-compatible endpoint). When `AUTO_ROUTE_PROVIDERS=true` and `UPSTREAM_BASE_URL` uses a built-in provider URL, `/v1/*` auto-routes by Bearer key prefix (`sk-or-*`, `gsk_*`, `AIza*`, `sk-*`, `ollama`) or conservative model hint, or callers can select a provider via `/<provider>/v1/*` or `X-Upstream-Provider`.
+- **Path joining rule:** Upstream base URLs already include their API version prefix (e.g. `/v1beta/openai` for Gemini, `/v1` for OpenAI, `/openai/v1` for Groq). The proxy strips `/<provider>` (if present) and `/v1`, then maps incoming routes directly: `POST /{,<provider>/}v1/chat/completions` → `${resolvedBaseUrl}/chat/completions`, `GET /{,<provider>/}v1/models` → `${resolvedBaseUrl}/models`.
 - **Free-tier models listed in the default pricing table:** `gemini-3.5-flash-lite` (default), `gemini-3.8-flash`, `gemini-4-hydrogen`.
 - **Built-in mock upstream** (`MOCK_UPSTREAM=true`): a local, deterministic OpenAI-compatible server. Tests, evals, the public demo, and the Render deployment can all run at **$0 with zero quota burn**.
 - Model IDs and prices in `governor.config.json` are **editable data, not code**. They must be verified against the provider's current docs before any real-money use.
@@ -238,8 +238,11 @@ The prices above are **placeholders** for tests and demos. Verify them against c
 | Var | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | Listen port (Render sets this) |
-| `UPSTREAM_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | Env-only upstream base URL (validated against SSRF rules; never overridable via config/headers) |
-| `UPSTREAM_API_KEY` | unset | Optional server-managed key (env-only, see §9.5) |
+| `UPSTREAM_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | Default env-only upstream base URL (validated against SSRF rules; custom non-default URLs keep `/v1/*` pinned to that URL) |
+| `UPSTREAM_API_KEY` | unset | Optional server-managed key (env-only, see §9.5; never cross-injected into another provider when key prefix conflicts) |
+| `AUTO_ROUTE_PROVIDERS` | `true` | Auto-route `/v1/*` by key prefix and model hints when using built-in provider URLs |
+| `<PROVIDER>_UPSTREAM_BASE_URL` | built-in defaults | Optional env-only URL overrides for `GEMINI`, `OPENAI`, `GROQ`, `OPENROUTER`, or `OLLAMA` (`http://localhost:11434/v1`) |
+| `<PROVIDER>_UPSTREAM_API_KEY` | unset | Optional per-provider server key fallback (`GEMINI`, `OPENAI`, `GROQ`, `OPENROUTER`) |
 | `MOCK_UPSTREAM` | `false` locally, `true` on Render | Route all upstream traffic to the built-in mock |
 | `CONFIG_PATH` | `./governor.config.json` | Config file location |
 | `DEMO_ENABLED` | `true` | Enable `/api/demo/*` |
@@ -307,7 +310,7 @@ Deterministic OpenAI-compatible server: `POST /v1/chat/completions` (streaming a
 - Dashboard endpoints expose no secrets; `governor.config.json` holds pricing and limits only.
 
 ### 7.2 Upstream SSRF prevention
-- `UPSTREAM_BASE_URL` may **only** be set via environment variable (never via `governor.config.json`, request headers, or query params).
+- `UPSTREAM_BASE_URL` and `<PROVIDER>_UPSTREAM_BASE_URL` may **only** be set via environment variable (never via `governor.config.json`, request headers, or query params); `X-Upstream-Provider` and `/<provider>/v1/*` only select from the built-in allowlist (`gemini`, `openai`, `groq`, `openrouter`, `ollama`).
 - Validated at startup (when `MOCK_UPSTREAM !== "true"`) and prior to upstream requests:
   - Must parse as a valid `URL` with no embedded `username`/`password`, query string, or fragment.
   - Scheme must be `https:`; `http:` is permitted **only** for explicit loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) for local dev/testing.

@@ -20,7 +20,7 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 ├─ package.json  governor.config.json  .env.example  .gitignore
 ├─ src/
 │  ├─ governor/   # PURE policy + accounting. No http, no fs, no timers.
-│  ├─ proxy/      # /v1/chat/completions, /v1/models, SSE pass-through, error builders
+│  ├─ proxy/      # /{,<provider>/}v1/chat/completions, /v1/models, multi-provider routing, SSE pass-through, error builders
 │  ├─ server/     # http server, routing, config hot-reload, event hub, demo, mock upstream
 │  └─ ui/         # index.html (single file: HTML + CSS + JS, no build step)
 ├─ test/
@@ -61,7 +61,7 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 - **Never log, store, or emit `Authorization`, `Proxy-Authorization`, `X-Api-Key`, `x-goog-api-key`, `Cookie`/`Set-Cookie`, `?key=` query params, or any API key**: not in logs, events, snapshots, error bodies, `X-Governor-*` headers, UI payloads, or test fixtures. Hash `Authorization` if an identity fallback is needed.
 - Never log full request bodies or prompts. Log run ID, model, token counts, cost, decision, status, and latency.
 - Do not commit `.env`. Only `.env.example` (placeholders) is tracked.
-- **SSRF protection:** `UPSTREAM_BASE_URL` is env-only (never overridable via `governor.config.json` or request headers). Validate at startup and before dispatch (`https:` required except `http:` on explicit `localhost`/`127.0.0.1`/`[::1]`, no credentials, block metadata/private IPs and DNS resolutions via `node:dns/promises`), and enforce `redirect: "manual"` on `fetch` (`3xx` → `502 UPSTREAM_UNAVAILABLE`).
+- **SSRF protection:** `UPSTREAM_BASE_URL` and `<PROVIDER>_UPSTREAM_BASE_URL` are env-only (never overridable via `governor.config.json` or raw URL headers; `X-Upstream-Provider` only selects from allowlisted provider names). Validate at startup and before dispatch (`https:` required except `http:` on explicit `localhost`/`127.0.0.1`/`[::1]`, no credentials, block metadata/private IPs and DNS resolutions via `node:dns/promises`), and enforce `redirect: "manual"` on `fetch` (`3xx` → `502 UPSTREAM_UNAVAILABLE`).
 
 ### Memory (512 MB ceiling)
 - **Every in-memory collection must have a hard cap** and an eviction rule. See `SPEC.md` §8 for exact constants (`MAX_STORED_EVENTS = 500`, `MAX_BLOCKED_EVENTS = 200`, `MAX_STORED_RUNS = 200`, `MAX_SSE_CLIENTS = 50`, `MAX_BODY_BYTES = 1_048_576` / 1 MB, `MAX_SSE_LINE_BYTES = 1_048_576` / 1 MB, `MAX_DEMO_IP_ENTRIES = 500`).
@@ -71,9 +71,9 @@ Budget Governor is an OpenAI-compatible HTTP proxy that enforces per-run token a
 
 ### Errors and API behavior
 - Error bodies use the OpenAI envelope `{ "error": { message, type: "budget_governor_error", code, param, run_id, details } }`.
-- Codes and statuses are fixed by `SPEC.md` §3.3: `BUDGET_EXCEEDED` 402, `RATE_LIMIT_EXCEEDED` 429 (`Retry-After` ≥ 1 s), `LOOP_DETECTED` 429, `UPSTREAM_UNAVAILABLE` 502, `GOVERNOR_ERROR` 503 (plus proxy request errors `400`, `401`, `404`, `405`, `413`).
-- Every `/v1/chat/completions` response includes `X-Governor-Run-Id`, `X-Governor-Spent-Usd`, and `X-Governor-Remaining-Usd`; blocked/fault responses also include `X-Governor-Block-Reason`.
-- Upstream path joining strips the local `/v1` prefix before appending `/chat/completions` or `/models` onto `UPSTREAM_BASE_URL` (so Gemini's `/v1beta/openai` receives `/v1beta/openai/chat/completions`).
+- Codes and statuses are fixed by `SPEC.md` §3.3: `BUDGET_EXCEEDED` 402, `RATE_LIMIT_EXCEEDED` 429 (`Retry-After` ≥ 1 s), `LOOP_DETECTED` 429, `UPSTREAM_UNAVAILABLE` 502, `GOVERNOR_ERROR` 503 (plus proxy request errors `400` including `UNSUPPORTED_PROVIDER`, `401`, `404`, `405`, `413`).
+- Every `/v1/chat/completions` and `/<provider>/v1/chat/completions` response includes `X-Governor-Run-Id`, `X-Governor-Provider`, `X-Governor-Spent-Usd`, and `X-Governor-Remaining-Usd`; blocked/fault responses also include `X-Governor-Block-Reason`.
+- Upstream path joining strips the optional `/<provider>` and local `/v1` prefix before appending `/chat/completions` or `/models` onto the resolved provider URL (so Gemini's `/v1beta/openai` receives `/v1beta/openai/chat/completions`).
 - For `stream: true`, inject `stream_options: { include_usage: true }`, fall back to deterministic char/4 estimation when `usage` is omitted (never `$0`), and on mid-stream budget cutoff abort upstream `AbortController`, record estimated spend, emit a structured SSE error event + `data: [DONE]`, and close.
 - Upstream 4xx responses pass through unchanged.
 - Denied calls must **not** reach upstream.

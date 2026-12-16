@@ -82,7 +82,8 @@ Agent ──HTTP──▶ src/proxy ──▶ src/governor (pure decisions)
 │  │  ├─ policy.js       # preflight decision + failure-mode logic
 │  │  └─ ring-buffer.js  # fixed-capacity buffer
 │  ├─ proxy/
-│  │  ├─ handler.js      # /v1/chat/completions, /v1/models
+│  │  ├─ handler.js      # /v1/chat/completions, /v1/models, /<provider>/v1/*
+│  │  ├─ providers.js    # multi-provider allowlist, key-prefix & model routing
 │  │  ├─ run-id.js       # X-Run-Id extraction and fallback derivation
 │  │  ├─ upstream.js     # fetch to upstream, abort handling
 │  │  ├─ sse.js          # SSE line parser and usage extraction
@@ -140,9 +141,10 @@ gov.updateConfig(cfg)   // atomic swap; keeps existing ledgers
 ### 3.3 `src/proxy/`: HTTP and SSE pass-through
 
 **Endpoints & OpenAI SDK Compatibility**
-- `POST /v1/chat/completions`: accepts standard OpenAI SDK JSON requests (`model`, `messages`, optional `max_tokens` / `max_completion_tokens`, `stream: true`, `stream_options: { include_usage: true }`) and headers (`Authorization: Bearer ...`, `Content-Type: application/json`, optional `X-Run-Id`).
-- `GET /v1/models`: forwarded to `${UPSTREAM_BASE_URL}/models`, with a static fallback list built from `modelPricing` keys if upstream fails.
-- Other methods on `/v1/*` return `405 METHOD_NOT_ALLOWED`; unknown routes return `404 NOT_FOUND` — both using the OpenAI error envelope.
+- `POST /v1/chat/completions` and `POST /<provider>/v1/chat/completions`: accept standard OpenAI SDK JSON requests (`model`, `messages`, optional `max_tokens` / `max_completion_tokens`, `stream: true`, `stream_options: { include_usage: true }`) and headers (`Authorization: Bearer ...`, `Content-Type: application/json`, optional `X-Run-Id`, optional `X-Upstream-Provider`). Supported `<provider>` prefixes: `gemini`, `openai`, `groq`, `openrouter`, `ollama`.
+- `GET /v1/models` and `GET /<provider>/v1/models`: forwarded to the resolved provider's `/models` endpoint, with a static fallback list built from `modelPricing` keys if upstream fails.
+- On `/v1/*` with the default upstream and `AUTO_ROUTE_PROVIDERS=true`, requests auto-route by Bearer key prefix (`sk-or-` → `openrouter`, `gsk_` → `groq`, `AIza` → `gemini`, `sk-` → `openai`, `ollama` → `ollama`; `sk-ant-` fails fast with `400 UNSUPPORTED_PROVIDER`) or conservative model hints (`gemini-*`, `gpt-*`, `name:tag` for Ollama).
+- Other methods on `/v1/*` or `/<provider>/v1/*` return `405 METHOD_NOT_ALLOWED`; unknown routes return `404 NOT_FOUND` — both using the OpenAI error envelope.
 
 **Request flow**
 1. Read and parse JSON body once (cap at `MAX_BODY_BYTES = 1_048_576` bytes; larger returns `413 PAYLOAD_TOO_LARGE`; malformed JSON or missing `messages` array returns `400 INVALID_REQUEST`).
@@ -156,6 +158,7 @@ gov.updateConfig(cfg)   // atomic swap; keeps existing ledgers
 **Diagnostic headers**
 Every `/v1/chat/completions` response includes:
 - `X-Governor-Run-Id`: resolved run ID
+- `X-Governor-Provider`: resolved target provider (`gemini`, `openai`, `groq`, `openrouter`, `ollama`, `custom`, or `mock`)
 - `X-Governor-Spent-Usd`: formatted run spend in USD (e.g. `"0.012450"`, derived from integer micro-USD)
 - `X-Governor-Remaining-Usd`: `max(0, limitUsd - spentUsd)` formatted in USD
 - `X-Governor-Block-Reason`: present on all blocked/fault responses (`402`, `429`, `502`, `503`), equal to `error.code` (e.g. `BUDGET_EXCEEDED`, `RATE_LIMIT_EXCEEDED`, `LOOP_DETECTED`, `UPSTREAM_UNAVAILABLE`, `GOVERNOR_ERROR`)
@@ -195,7 +198,8 @@ For non-streaming `200` responses, spend headers reflect post-call updated spend
 | `UPSTREAM_UNAVAILABLE` | **502** | Upstream timeout, network error, `3xx` redirect, or `5xx` | `X-Governor-Block-Reason`, `details.upstreamStatus` if known |
 | `GOVERNOR_ERROR` | **503** | Internal governor fault under `fail_closed` | `X-Governor-Block-Reason` |
 | `INVALID_REQUEST` / `INVALID_RUN_ID` | **400** | Malformed JSON, missing `messages`, or invalid `X-Run-Id` | Standard OpenAI error JSON |
-| `MISSING_API_KEY` | **401** | Live mode with neither `Authorization` nor `UPSTREAM_API_KEY` | Standard OpenAI error JSON |
+| `UNSUPPORTED_PROVIDER` | **400** | Invalid `X-Upstream-Provider` or `sk-ant-*` key | Standard OpenAI error JSON |
+| `MISSING_API_KEY` | **401** | Live mode with neither `Authorization` nor matching server key (`ollama` excepted) | Standard OpenAI error JSON |
 | `NOT_FOUND` / `METHOD_NOT_ALLOWED` | **404** / **405** | Unsupported route or HTTP method | Standard OpenAI error JSON |
 | `PAYLOAD_TOO_LARGE` | **413** | Request body exceeds `MAX_BODY_BYTES` (1 MB) | Standard OpenAI error JSON |
 

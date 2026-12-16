@@ -7,6 +7,7 @@ import {
   sendOpenAiError
 } from './errors.js';
 import { createSseInspector } from './sse.js';
+import { DEFAULT_PROVIDER_URLS, resolveProviderTarget } from './providers.js';
 import {
   DEFAULT_UPSTREAM_TIMEOUT_MS,
   buildUpstreamHeaders,
@@ -97,20 +98,26 @@ export function createProxyHandler({
   now = () => Date.now(),
   log = () => {}
 }) {
-  function resolveTargets(runId) {
+  function resolveTargets(
+    runId,
+    { routeProvider = null, headerProvider = undefined, incomingAuthHeader = '', model = '' } = {}
+  ) {
     const cfg = getUpstreamConfig();
     const demoOverride = runId ? demoOverrides.get(runId) : undefined;
-    const useMock = Boolean(cfg.mockUpstream || demoOverride?.useMock);
-    const baseUrl = useMock ? getMockUpstreamUrl() : cfg.upstreamBaseUrl;
-    const serverApiKey = useMock ? '' : cfg.upstreamApiKey || '';
-    const extraSecrets = cfg.upstreamApiKey ? [cfg.upstreamApiKey] : [];
-    return {
-      useMock,
-      baseUrl,
-      serverApiKey,
-      extraSecrets,
-      budgetOverrideMicroUsd: demoOverride?.budgetMicroUsd ?? null
-    };
+    return resolveProviderTarget({
+      routeProvider,
+      headerProvider,
+      incomingAuthHeader,
+      model,
+      mockUpstream: cfg.mockUpstream,
+      mockUpstreamUrl: getMockUpstreamUrl(),
+      demoOverride,
+      upstreamBaseUrl: cfg.upstreamBaseUrl,
+      upstreamApiKey: cfg.upstreamApiKey || '',
+      providerUrls: cfg.providerUrls || DEFAULT_PROVIDER_URLS,
+      providerApiKeys: cfg.providerApiKeys || {},
+      autoRouteProviders: cfg.autoRouteProviders !== false
+    });
   }
 
   function emitRunUpdated(runId) {
@@ -120,13 +127,27 @@ export function createProxyHandler({
     }
   }
 
-  async function handleModels(req, res) {
-    const cfg = getUpstreamConfig();
-    const baseUrl = cfg.mockUpstream ? getMockUpstreamUrl() : cfg.upstreamBaseUrl;
-    const extraSecrets = cfg.upstreamApiKey ? [cfg.upstreamApiKey] : [];
+  async function handleModels(req, res, route = { routeProvider: null }) {
+    const targets = resolveTargets(null, {
+      routeProvider: route?.routeProvider ?? null,
+      headerProvider: req.headers['x-upstream-provider'],
+      incomingAuthHeader: req.headers.authorization
+    });
+    if (!targets.ok) {
+      sendOpenAiError(res, {
+        status: targets.status,
+        code: targets.code,
+        message: targets.message,
+        extraSecrets: targets.extraSecrets
+      });
+      return;
+    }
+
+    const canQueryUpstream =
+      targets.useMock || !targets.requiresApiKey || targets.hasIncomingAuth || Boolean(targets.serverApiKey);
     const headers = buildUpstreamHeaders({
       incomingHeaders: req.headers,
-      upstreamApiKey: cfg.mockUpstream ? '' : cfg.upstreamApiKey || ''
+      upstreamApiKey: targets.useMock ? '' : targets.serverApiKey
     });
 
     const clientController = new AbortController();
@@ -137,29 +158,32 @@ export function createProxyHandler({
     res.once('close', onResClose);
 
     try {
-      const { response, cleanup } = await fetchUpstream({
-        baseUrl,
-        incomingPath: '/v1/models',
-        method: 'GET',
-        headers,
-        timeoutMs: Math.min(upstreamTimeoutMs, 10_000),
-        clientSignal: clientController.signal
-      });
-      try {
-        if (response.ok) {
-          const payload = Buffer.from(await response.arrayBuffer());
-          const outHeaders = filterUpstreamResponseHeaders(response.headers);
-          outHeaders['content-type'] =
-            outHeaders['content-type'] || 'application/json; charset=utf-8';
-          outHeaders['content-length'] = String(payload.length);
-          responseDone = true;
-          res.writeHead(response.status, outHeaders);
-          res.end(payload);
-          return;
+      if (canQueryUpstream) {
+        const { response, cleanup } = await fetchUpstream({
+          baseUrl: targets.baseUrl,
+          incomingPath: '/v1/models',
+          method: 'GET',
+          headers,
+          timeoutMs: Math.min(upstreamTimeoutMs, 10_000),
+          clientSignal: clientController.signal
+        });
+        try {
+          if (response.ok) {
+            const payload = Buffer.from(await response.arrayBuffer());
+            const outHeaders = filterUpstreamResponseHeaders(response.headers);
+            outHeaders['content-type'] =
+              outHeaders['content-type'] || 'application/json; charset=utf-8';
+            outHeaders['content-length'] = String(payload.length);
+            outHeaders['X-Governor-Provider'] = targets.provider;
+            responseDone = true;
+            res.writeHead(response.status, outHeaders);
+            res.end(payload);
+            return;
+          }
+          await response.body?.cancel?.().catch(() => {});
+        } finally {
+          cleanup();
         }
-        await response.body?.cancel?.().catch(() => {});
-      } finally {
-        cleanup();
       }
     } catch {
       // Fall back to static model list from governor.config.json below.
@@ -181,12 +205,12 @@ export function createProxyHandler({
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(fallbackBody),
-      ...(extraSecrets.length > 0 ? {} : {})
+      'X-Governor-Provider': targets.provider
     });
     res.end(fallbackBody);
   }
 
-  async function handleChatCompletions(req, res) {
+  async function handleChatCompletions(req, res, route = { routeProvider: null }) {
     const startMs = now();
     const parsedBody = await readJsonBody(req, MAX_BODY_BYTES);
     if (!parsedBody.ok) {
@@ -226,21 +250,43 @@ export function createProxyHandler({
     }
 
     const runId = runResult.runId;
-    const targets = resolveTargets(runId);
+    const targets = resolveTargets(runId, {
+      routeProvider: route?.routeProvider ?? null,
+      headerProvider: req.headers['x-upstream-provider'],
+      incomingAuthHeader: req.headers.authorization,
+      model: effectiveModel
+    });
 
-    const hasIncomingAuth =
-      typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0;
-    if (!targets.useMock && !hasIncomingAuth && !targets.serverApiKey) {
+    if (!targets.ok) {
       const diag = buildDiagnosticHeaders({
         runId,
         spentMicroUsd: 0,
         limitMicroUsd: Math.round(govConfig.maxUsdPerRun * 1_000_000),
-        blockCode: 'MISSING_API_KEY'
+        blockCode: targets.code
+      });
+      sendOpenAiError(res, {
+        status: targets.status,
+        code: targets.code,
+        message: targets.message,
+        runId,
+        headers: diag,
+        extraSecrets: targets.extraSecrets
+      });
+      return;
+    }
+
+    if (!targets.useMock && targets.requiresApiKey && !targets.hasIncomingAuth && !targets.serverApiKey) {
+      const diag = buildDiagnosticHeaders({
+        runId,
+        spentMicroUsd: 0,
+        limitMicroUsd: Math.round(govConfig.maxUsdPerRun * 1_000_000),
+        blockCode: 'MISSING_API_KEY',
+        provider: targets.provider
       });
       sendOpenAiError(res, {
         status: 401,
         code: 'MISSING_API_KEY',
-        message: 'Missing Authorization Bearer API key and no UPSTREAM_API_KEY configured.',
+        message: `Missing Authorization Bearer API key for provider "${targets.provider}" and no matching server API key configured.`,
         runId,
         headers: diag,
         extraSecrets: targets.extraSecrets
@@ -262,6 +308,7 @@ export function createProxyHandler({
       events?.emit({
         type: 'call.blocked',
         runId,
+        provider: targets.provider,
         model: preflight.model || effectiveModel,
         code: preflight.code,
         reason: preflight.message,
@@ -275,7 +322,8 @@ export function createProxyHandler({
         runId,
         spentMicroUsd: preflight.spentMicroUsd ?? 0,
         limitMicroUsd: preflight.limitMicroUsd ?? 0,
-        blockCode: preflight.code
+        blockCode: preflight.code,
+        provider: targets.provider
       });
       if (preflight.code === 'RATE_LIMIT_EXCEEDED' && typeof preflight.retryAfterMs === 'number') {
         diag['Retry-After'] = String(Math.max(1, Math.ceil(preflight.retryAfterMs / 1000)));
@@ -283,6 +331,7 @@ export function createProxyHandler({
 
       log('info', 'proxy.call_blocked', {
         runId,
+        provider: targets.provider,
         model: preflight.model || effectiveModel,
         code: preflight.code,
         status: preflight.status,
@@ -302,11 +351,12 @@ export function createProxyHandler({
     }
 
     if (wasNewRun) {
-      events?.emit({ type: 'run.started', runId, model: preflight.model });
+      events?.emit({ type: 'run.started', runId, model: preflight.model, provider: targets.provider });
     }
     events?.emit({
       type: 'call.allowed',
       runId,
+      provider: targets.provider,
       model: preflight.model,
       stream: body.stream === true,
       pricingFallback: Boolean(preflight.pricingFallback),
@@ -398,6 +448,7 @@ export function createProxyHandler({
       events?.emit({
         type: 'call.blocked',
         runId,
+        provider: targets.provider,
         model: preflight.model,
         code: 'UPSTREAM_UNAVAILABLE',
         reason: message,
@@ -408,7 +459,8 @@ export function createProxyHandler({
         runId,
         spentMicroUsd: preflight.spentMicroUsd,
         limitMicroUsd: preflight.limitMicroUsd,
-        blockCode: 'UPSTREAM_UNAVAILABLE'
+        blockCode: 'UPSTREAM_UNAVAILABLE',
+        provider: targets.provider
       });
       markCompleted();
       sendOpenAiError(res, {
@@ -431,6 +483,7 @@ export function createProxyHandler({
         events?.emit({
           type: 'call.blocked',
           runId,
+          provider: targets.provider,
           model: preflight.model,
           code: 'UPSTREAM_UNAVAILABLE',
           reason: message,
@@ -441,7 +494,8 @@ export function createProxyHandler({
           runId,
           spentMicroUsd: preflight.spentMicroUsd,
           limitMicroUsd: preflight.limitMicroUsd,
-          blockCode: 'UPSTREAM_UNAVAILABLE'
+          blockCode: 'UPSTREAM_UNAVAILABLE',
+          provider: targets.provider
         });
         markCompleted();
         sendOpenAiError(res, {
@@ -464,7 +518,8 @@ export function createProxyHandler({
         const diag = buildDiagnosticHeaders({
           runId,
           spentMicroUsd: preflight.spentMicroUsd,
-          limitMicroUsd: preflight.limitMicroUsd
+          limitMicroUsd: preflight.limitMicroUsd,
+          provider: targets.provider
         });
         markCompleted();
         res.writeHead(response.status, { ...respHeaders, ...diag });
@@ -496,6 +551,7 @@ export function createProxyHandler({
       events?.emit({
         type: 'call.completed',
         runId,
+        provider: targets.provider,
         model: recorded.model,
         promptTokens: recorded.promptTokens,
         completionTokens: recorded.completionTokens,
@@ -507,6 +563,7 @@ export function createProxyHandler({
 
       log('info', 'proxy.call_completed', {
         runId,
+        provider: targets.provider,
         model: recorded.model,
         promptTokens: recorded.promptTokens,
         completionTokens: recorded.completionTokens,
@@ -519,7 +576,8 @@ export function createProxyHandler({
       const diag = buildDiagnosticHeaders({
         runId,
         spentMicroUsd: recorded.totalSpentMicroUsd,
-        limitMicroUsd: recorded.limitMicroUsd
+        limitMicroUsd: recorded.limitMicroUsd,
+        provider: targets.provider
       });
       markCompleted();
       res.writeHead(response.status, { ...respHeaders, ...diag });
@@ -584,6 +642,7 @@ export function createProxyHandler({
       events?.emit({
         type: 'call.blocked',
         runId,
+        provider: targets.provider,
         model: preflight.model,
         code: 'UPSTREAM_UNAVAILABLE',
         reason: message,
@@ -594,7 +653,8 @@ export function createProxyHandler({
         runId,
         spentMicroUsd: preflight.spentMicroUsd,
         limitMicroUsd: preflight.limitMicroUsd,
-        blockCode: 'UPSTREAM_UNAVAILABLE'
+        blockCode: 'UPSTREAM_UNAVAILABLE',
+        provider: targets.provider
       });
       markCompleted();
       sendOpenAiError(res, {
@@ -618,6 +678,7 @@ export function createProxyHandler({
         events?.emit({
           type: 'call.blocked',
           runId,
+          provider: targets.provider,
           model: preflight.model,
           code: 'UPSTREAM_UNAVAILABLE',
           reason: message,
@@ -628,7 +689,8 @@ export function createProxyHandler({
           runId,
           spentMicroUsd: preflight.spentMicroUsd,
           limitMicroUsd: preflight.limitMicroUsd,
-          blockCode: 'UPSTREAM_UNAVAILABLE'
+          blockCode: 'UPSTREAM_UNAVAILABLE',
+          provider: targets.provider
         });
         markCompleted();
         sendOpenAiError(res, {
@@ -651,7 +713,8 @@ export function createProxyHandler({
         const diag = buildDiagnosticHeaders({
           runId,
           spentMicroUsd: preflight.spentMicroUsd,
-          limitMicroUsd: preflight.limitMicroUsd
+          limitMicroUsd: preflight.limitMicroUsd,
+          provider: targets.provider
         });
         markCompleted();
         res.writeHead(response.status, { ...respHeaders, ...diag });
@@ -667,7 +730,8 @@ export function createProxyHandler({
         ...buildDiagnosticHeaders({
           runId,
           spentMicroUsd: preflight.spentMicroUsd,
-          limitMicroUsd: preflight.limitMicroUsd
+          limitMicroUsd: preflight.limitMicroUsd,
+          provider: targets.provider
         })
       };
       res.writeHead(200, preHeaders);
@@ -730,6 +794,7 @@ export function createProxyHandler({
               events?.emit({
                 type: 'call.blocked',
                 runId,
+                provider: targets.provider,
                 model: recorded.model,
                 code: prog.code,
                 reason: prog.message,
@@ -799,6 +864,7 @@ export function createProxyHandler({
         events?.emit({
           type: 'call.blocked',
           runId,
+          provider: targets.provider,
           model: recorded.model,
           code: streamErrorCode,
           reason: streamErrorMessage,
@@ -834,6 +900,7 @@ export function createProxyHandler({
       events?.emit({
         type: 'call.completed',
         runId,
+        provider: targets.provider,
         model: recorded.model,
         promptTokens: recorded.promptTokens,
         completionTokens: recorded.completionTokens,
@@ -846,6 +913,7 @@ export function createProxyHandler({
 
       log('info', 'proxy.stream_completed', {
         runId,
+        provider: targets.provider,
         model: recorded.model,
         promptTokens: recorded.promptTokens,
         completionTokens: recorded.completionTokens,
